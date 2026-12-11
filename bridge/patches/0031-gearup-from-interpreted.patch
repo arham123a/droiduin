@@ -1,0 +1,25 @@
+Reason: two-gear runtime only offers the heavy tier to regions the LITE tier already compiled (LockForGearUpTranslation accepts kLiteTranslated only), so a region the lite translator rejects is installed as kInterpreted and can never gear up however hot it runs — but the heavy frontend implements instructions the lite one lacks (NEON FMAXP/FMINP/FMAXNMP/FMINNMP at AdvSimdThreeSameLowering), so those regions are exactly what the optimizing tier is for. Two-gear now tries the heavy tier once before settling on the interpreter.
+
+--- a/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc
++++ b/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc
+@@ -318,6 +318,20 @@
+       params.counter_location = &entry->invocation_counter;
+     }
+     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
++
++    // region digitalis
++    // Last resort in two-gear mode: a region the lite tier rejects is otherwise
++    // installed as kInterpreted, and LockForGearUpTranslation only ever accepts
++    // kLiteTranslated — so it can never reach the optimizing tier, no matter how
++    // hot it gets. That is a coverage inversion, not a tuning choice: the heavy
++    // frontend handles instructions the lite translator lacks (e.g. the NEON
++    // pairwise FMAXP/FMINP family it lowers at AdvSimdThreeSameLowering), so the
++    // region the lite tier cannot compile is exactly one the heavy tier can. Try
++    // it once here; if the heavy frontend bails too, the interpreter stands.
++    if (!success && g_translation_mode == TranslationMode::kTwoGear) {
++      std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);
++    }
++    // endregion
+   }
+ 
+   if (!success) {

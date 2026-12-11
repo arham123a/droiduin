@@ -1,0 +1,39 @@
+Reason: hold the tier-coverage table to what the JIT actually translates, so the gate fails a later LOSS instead of silently accepting drift. Data only: cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt is read by the test, never at runtime, so this changes no code and no cspf. Regenerated with the test binary's own generator (Arm64TierCoverage.DISABLED_RegenerateTable).
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
++++ b/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/arm64_tier_coverage.txt
+@@ -257,13 +257,13 @@
+ fmaxnm 128 128 128
+ fmaxnmp 1 0 0
+ fmaxnmv 13 13 13
+-fmaxp 24 4 12
++fmaxp 24 16 12
+ fmaxv 24 24 24
+ fmin 128 128 128
+ fminnm 128 128 128
+-fminnmp 1 0 0
++fminnmp 1 1 0
+ fminnmv 1 1 1
+-fminp 7 2 3
++fminp 7 6 3
+ fminv 14 14 14
+ fmla 128 128 113
+ fmlal 100 0 0
+@@ -287,7 +287,7 @@
+ fnmadd 128 128 128
+ fnmsub 128 128 128
+ fnmul 128 128 128
+-frecpe 124 0 0
++frecpe 124 106 0
+ frecps 128 128 126
+ frint32z 2 0 0
+ frint64z 1 0 0
+@@ -298,7 +298,7 @@
+ frintp 128 128 114
+ frintx 128 128 128
+ frintz 128 128 118
+-frsqrte 44 0 0
++frsqrte 44 35 0
+ frsqrts 50 50 38
+ fscale 1 0 0
+ fsqrt 128 128 128

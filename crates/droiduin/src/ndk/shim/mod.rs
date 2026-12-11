@@ -60,11 +60,14 @@ mod stdio;
 mod surface_control;
 mod surface_texture;
 mod sync;
+mod thermal;
 mod thread;
 mod trace;
 mod unwind;
 pub(crate) mod vulkan;
 mod window;
+mod workduration;
+mod system_health;
 
 use std::{
     ffi::CString,
@@ -271,6 +274,9 @@ pub(crate) fn lookup(lib: &SystemLib, name: &[u8]) -> Option<usize> {
         .or_else(|| choreographer::lookup(name))
         .or_else(|| trace::lookup(name))
         .or_else(|| performance_hint::lookup(name))
+        .or_else(|| thermal::lookup(name))
+        .or_else(|| workduration::lookup(name))
+        .or_else(|| system_health::lookup(name))
         .or_else(|| sensor::lookup(name))
         .or_else(|| font::lookup(name))
         .or_else(|| surface_control::lookup(name))

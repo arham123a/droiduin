@@ -81,8 +81,9 @@ const KEPT: [&str; 23] = [
 /// decide which encoders open, so the media codec cache's key
 /// (`crate::ffmpeg::encoder_cache`) reads some, and must read them alike here and in the
 /// host's probe.
-const KEPT_PREFIXES: [&str; 19] = [
+const KEPT_PREFIXES: [&str; 20] = [
     "DROIDUIN_",
+    "BERBERIS_",
     "WAYLAND_",
     "ANDROID_",
     "LC_",

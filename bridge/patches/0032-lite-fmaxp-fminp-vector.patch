@@ -1,0 +1,91 @@
+Reason: the lite translator has no FMAXP/FMINP/FMAXNMP/FMINNMP lowering for FP32/FP64, and the heavy frontend bails on the non-FP16 forms too (frontend.cc: 'FP32/FP64 FMAXP/... are not lowered here'), so every region containing Unity's hot fmaxp reduction bailed to the interpreter on every execution — the single dominant JIT break in a real Unity game. Fold each vector's adjacent pairs with EmitArmFpMinMax (the helper whose NaN and +-0 rules already match Arm), concatenate, and mask for .2S.
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc	2026-12-10 10:58:38.475282638 +0530
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_simd_three_same.inc	2026-12-10 10:57:07.866373172 +0530
+@@ -5583,6 +5583,86 @@
+       //
+       // The Armv8.2 FP16 form (.4H/.8H) keeps the same pair layout but needs an
+       // F16C round-trip to reach a packed-single HADDPS; see the branch below.
++      // FMAXP / FMINP / FMAXNMP / FMINNMP (vector, FP32 .2S/.4S, FP64 .2D).
++      //
++      // Arm folds each vector's adjacent lane pairs and concatenates the results:
++      // .4S -> Vd = [f(n0,n1), f(n2,n3), f(m0,m1), f(m2,m3)]; .2S uses only the
++      // low half of each vector and zeroes the rest; .2D gives [f(n0,n1), f(m0,m1)].
++      // The pair fold itself is an ordinary Arm FMAX/FMIN/FMAXNM/FMINNM, so it is
++      // emitted by EmitArmFpMinMax — the one helper whose NaN propagation, FMAXNM
++      // NaN substitution and +-0 tie rules are known to match Arm.
++      //
++      // Fold each vector in place, then concatenate the two. Per-vector fold with
++      // a lane swap S (swap the pair inside each group of two):
++      //   Vn' = minmax(S(Vn), Vn)  = [f(n0,n1), f(n1,n0), f(n2,n3), f(n3,n2)]
++      //   Vm' = minmax(S(Vm), Vm)  = [f(m0,m1), ..., f(m2,m3), ...]
++      // so lane 0 and lane 2 of each hold the two pair results (lanes 1 and 3 hold
++      // them again, in swapped operand order, which is the same value for a
++      // symmetric f; for a NaN-carrying pair both lanes are the same NaN).
++      // Gathering lanes 0/2 of Vn' and Vm' then gives Arm's .4S answer:
++      //   PSHUFD 0x08 (0,2,0,0) on each, then MOVLHPS(Vn', Vm') = [A, B, C, D].
++      // .2S takes UNPCKLDQ(Vn', Vm') = [A, C, A, C] and zeroes the upper half.
++      // .2D folds with SHUFPD's 1-element swap and concatenates with UNPCKLQDQ.
++      //
++      // PS/PD/QDQ UNPCK forms are the integer encodings: on whole elements the
++      // operation is bitwise (select and stitch), so the integer mnemonic emits
++      // exactly the bytes the float one would.
++      //
++      // This is Unity's hot reduction (fmaxp v0.2s, v2.2s, v0.2s, tens of
++      // thousands of executions per frame); without it, every region containing
++      // one bailed to the interpreter on every execution.
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV:
++      case Decoder::AdvSimdThreeSameOpcode::kFminnmpV: {
++        if (args.is_fp16) { success_ = false; return; }  // FP16 pairwise: interpreter
++        const bool is_double = (args.size & 1);
++        if (is_double && !args.q) { Undefined(); return; }  // .1D reserved
++        const bool is_max = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxpV ||
++                             args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV);
++        const bool is_nm = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmaxnmpV ||
++                           args.opcode == Decoder::AdvSimdThreeSameOpcode::kFminnmpV);
++        SimdRegister xn = AllocTempSimdReg();
++        SimdRegister xm = AllocTempSimdReg();
++        SimdRegister xswap = AllocTempSimdReg();
++        if (!success()) { return; }
++        LoadVReg(xn, args.rn);
++        LoadVReg(xm, args.rm);
++        if (is_double) {
++          // Swap the two doubles: SHUFPD (0x01) -> lane 0 computes f(n0,n1).
++          as_.Movdqa(xswap, xn);
++          as_.Shufpd(xswap, xswap, static_cast<int8_t>(0x01));
++          if (!EmitArmFpMinMax(xn, xswap, is_max, is_nm, /*is_double=*/true)) { return; }
++          as_.Movdqa(xswap, xm);
++          as_.Shufpd(xswap, xswap, static_cast<int8_t>(0x01));
++          if (!EmitArmFpMinMax(xm, xswap, is_max, is_nm, /*is_double=*/true)) { return; }
++          // [f(n0,n1), f(m0,m1)] in the low two qwords.
++          as_.Punpcklqdq(xn, xm);
++          StoreVReg(args.rd, xn);
++          return;
++        }
++        // FP32: swap lanes 1<->0 and 3<->2 (PSHUFD 0xB1) so each adjacent pair
++        // meets its partner; the fold then leaves it in lanes 0 and 2.
++        as_.Movdqa(xswap, xn);
++        as_.Pshufd(xswap, xswap, static_cast<int8_t>(0xB1));
++        if (!EmitArmFpMinMax(xn, xswap, is_max, is_nm, /*is_double=*/false)) { return; }
++        as_.Movdqa(xswap, xm);
++        as_.Pshufd(xswap, xswap, static_cast<int8_t>(0xB1));
++        if (!EmitArmFpMinMax(xm, xswap, is_max, is_nm, /*is_double=*/false)) { return; }
++        if (!args.q) {
++          // .2S: [f(n0,n1), f(m0,m1), ...] then zero the upper half.
++          as_.Punpckldq(xn, xm);
++          MaskLow64(xn);
++        } else {
++          // .4S: gather lanes 0/2 of each, then join the low halves.
++          as_.Pshufd(xn, xn, static_cast<int8_t>(0x08));
++          as_.Pshufd(xm, xm, static_cast<int8_t>(0x08));
++          as_.Movlhps(xn, xm);
++        }
++        StoreVReg(args.rd, xn);
++        return;
++      }
++
+       case Decoder::AdvSimdThreeSameOpcode::kFaddpV: {
+         if (args.is_fp16) {
+           // FP16 vector FADDP .4H / .8H via the F16C round-trip.  Widen each

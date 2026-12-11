@@ -1,0 +1,34 @@
+Reason: an unshifted logical register operand is lowered as a copy into a temp plus the op (EmitShift copies src2 and then returns early when shift_amount == 0), so 11.05% of libunity.so .text and 19.86% of libil2cpp.so .text - every unshifted AND/ORR/EOR, 98-99% of which are the ORR-with-ZR mov alias - pays one fully dead host mov and one temp. Read src2 in place when the operand is not inverted and the shift is zero (safe: src2 is only read and res is a fresh back-of-pool temp), keep the copy for shifted and inverted operands: 4 host insns -> 3 for ORR-with-ZR, 3 -> 2 otherwise. Expect ~1.5-3% cspf.
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -790,13 +790,22 @@
+   Register LogicalShiftedReg(Decoder::LogicalShiftedRegOpcode opcode, bool is_64bit,
+                               bool invert, Register src1, Register src2,
+                               Decoder::ShiftType shift_type, uint8_t shift_amount) {
+-    Register op2 = AllocTempReg();
+-    EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+-    if (invert) {
+-      if (is_64bit) {
+-        as_.Notq(op2);
+-      } else {
+-        as_.Notl(op2);
++    // LSL #0 is the identity, so an uninverted operand needs no copy: src2 is
++    // only read by the AND/ORR/EOR below and res is a fresh temp, so the two
++    // never alias. Unshifted register AND/ORR/EOR (including the ORR-with-ZR
++    // mov alias) is the common shape in real code, so this saves a host mov
++    // per instance. An inverted operand (BIC/ORN/EON/BICS) still needs a
++    // scratch register for the NOT.
++    Register op2 = src2;
++    if (invert || shift_amount != 0) {
++      op2 = AllocTempReg();
++      EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
++      if (invert) {
++        if (is_64bit) {
++          as_.Notq(op2);
++        } else {
++          as_.Notl(op2);
++        }
+       }
+     }
+     Register res = AllocTempReg();

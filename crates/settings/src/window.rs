@@ -419,10 +419,13 @@ impl Default for WindowDefaults {
 /// The Render resolution choices: how many times the window's resolution an app draws at.
 pub const RENDER_SCALES: [f32; 3] = [1.0, 1.5, 2.0];
 
-/// A stored render scale: a finite number, held to 1.0..=2.0.
+/// A stored render scale: a finite number. The Hub offers 1x/1.5x/2x (RENDER_SCALES), but
+/// the store also accepts values below 1x: an app drawing at a fraction of the window's
+/// resolution (e.g. 0.5x, a quarter of the pixels) is the cheapest way to lift a game that
+/// the ARM translator makes CPU-bound, and every engine's own scaling handles it.
 pub fn render_scale(text: &str) -> Option<f32> {
     let r = text.trim().parse::<f32>().ok()?;
-    r.is_finite().then(|| r.clamp(1.0, 2.0))
+    r.is_finite().then(|| r.clamp(0.25, 2.0))
 }
 
 /// A stored density factor ("Display size"): a finite number above 0.

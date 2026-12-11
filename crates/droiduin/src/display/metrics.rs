@@ -130,9 +130,12 @@ impl Scaling {
         let (factor, render) = crate::live_settings::display_scaling().unwrap_or((1.0, 1.0));
         Scaling {
             factor: env("DROIDUIN_DENSITY_FACTOR").unwrap_or(factor),
+            // 0.25..=2.0, not 1.0..=2.0: drawing below the window's resolution is the
+            // cheapest speedup for an app the ARM translator makes CPU-bound (see
+            // settings::window::render_scale).
             render: env("DROIDUIN_RENDER_SCALE")
                 .unwrap_or(render)
-                .clamp(1.0, 2.0),
+                .clamp(0.25, 2.0),
         }
     }
 }

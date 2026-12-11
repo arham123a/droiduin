@@ -1045,17 +1045,22 @@ public final class Launcher {
             Log.w(TAG, "Nothing to start in this process");
             return;
         }
-        if (info == null && args.length > 8) {
-            intent = parseIntent(packageName, args, 8)
+        // The options of `run` (index 8 on) become an Intent. Their extras are the caller's
+        // whichever activity ends up starting, so a resolved activity takes them as they are
+        // and the launcher activity gets them on top of the ACTION_MAIN intent it needs.
+        Intent parsed = null;
+        if (args.length > 8) {
+            parsed = parseIntent(packageName, args, 8)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            java.util.List<android.content.pm.ResolveInfo> found = pm.queryOwn(intent,
-                    android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
-            if (!found.isEmpty()) {
-                info = found.get(0).activityInfo;
-                intent.setComponent(new ComponentName(packageName, info.name));
-            } else {
-                Log.w(TAG, "No activity handles " + intent + ": starting the launcher activity");
-                intent = null;
+            if (info == null) {
+                java.util.List<android.content.pm.ResolveInfo> found = pm.queryOwn(parsed,
+                        android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+                if (!found.isEmpty()) {
+                    info = found.get(0).activityInfo;
+                    intent = parsed.setComponent(new ComponentName(packageName, info.name));
+                } else {
+                    Log.w(TAG, "No activity handles " + parsed + ": starting the launcher activity");
+                }
             }
         }
         if (info == null) {
@@ -1073,6 +1078,9 @@ public final class Launcher {
             intent = new Intent(Intent.ACTION_MAIN)
                     .addCategory(Intent.CATEGORY_LAUNCHER)
                     .setComponent(new ComponentName(packageName, info.name));
+            if (parsed != null) {
+                intent.putExtras(parsed);
+            }
         }
         ActivityTask task = new ActivityTask(packageName, pm, window, mainLooper);
         Launcher launcher = new Launcher(access, packageName, apkPath, dataDir, loader,

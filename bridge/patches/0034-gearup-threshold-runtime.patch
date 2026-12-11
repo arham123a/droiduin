@@ -1,0 +1,53 @@
+Reason: BERBERIS_GEARUP_MIN_INSNS was cached in a function-local static on the first call, and on this host the app environment is installed after the runtime library loads, so the default could be locked in before the caller's value was visible — which made every gear-up A/B look flat. Read it per gear-up so the knob is authoritative. (The default stays 20: with the threshold forced to 0, 78-180 regions geared up and frame time got dramatically worse, 9.5 fps best vs 19.9 lite-only, so small regions genuinely lose on the optimizing tier.)
+
+--- a/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc	2026-12-10 17:45:53.149823575 +0530
++++ b/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc	2026-12-10 17:51:32.844718839 +0530
+@@ -191,22 +191,36 @@
+ // tight single-pass output. Declining gear-up keeps the lite region, which is
+ // always correct and never slower than lite. Tunable via BERBERIS_GEARUP_MIN_INSNS
+ // for measurement sweeps.
++// region digitalis
++// Kept at 20: small hot regions LOSE on the optimizing tier. Measured in a real
++// Unity title with the threshold forced to 0, 78-180 regions geared up and the
++// frame time got dramatically worse (best window 9.5 fps vs 19.9 lite-only, one
++// window 1.27G instructions/frame at 1.25 fps) — the heavy tier's register
++// allocation and flag folding only pay off on long, loop-carrying regions, which
++// is exactly what this threshold exists to select.
+ constexpr size_t kDefaultGearUpMinInsns = 20;
++// endregion
+ 
+ size_t GetGearUpMinInsns() {
+-  static const size_t value = []() -> size_t {
+-    static ConfigStr config("BERBERIS_GEARUP_MIN_INSNS", "berberis.gearup_min_insns");
+-    const char* str = config.get();
+-    if (str) {
+-      char* end = nullptr;
+-      unsigned long parsed = strtoul(str, &end, 10);
+-      if (end != str && (*end == '\0' || *end == '\n')) {
+-        return static_cast<size_t>(parsed);
+-      }
++  // region digitalis
++  // Deliberately NOT cached in a function-local static. The value comes from the
++  // environment, and on this host the app environment is installed (app_env::apply)
++  // after the runtime library is loaded but before the first translation, so a
++  // first-call cache can lock in the default before the caller's setting is
++  // visible. Reading it per gear-up keeps BERBERIS_GEARUP_MIN_INSNS authoritative;
++  // ConfigStr caches the environment pointer itself, so this is a parse of a tiny
++  // string on a path that runs at most once per hot region.
++  static ConfigStr config("BERBERIS_GEARUP_MIN_INSNS", "berberis.gearup_min_insns");
++  const char* str = config.get();
++  if (str) {
++    char* end = nullptr;
++    unsigned long parsed = strtoul(str, &end, 10);
++    if (end != str && (*end == '\0' || *end == '\n')) {
++      return static_cast<size_t>(parsed);
+     }
+-    return kDefaultGearUpMinInsns;
+-  }();
+-  return value;
++  }
++  return kDefaultGearUpMinInsns;
++  // endregion
+ }
+ 
+ // Optimizing (second-gear) translation install. The heavy optimizer translates
