@@ -1,0 +1,237 @@
+Reason: the lite translator emits an unconditional 3-insn top-byte mask for EVERY guest load and store (ApplyTbi = mov + shl 8 + shr 8, lite_translator_integer_ctrl.inc:487-493, called at Load:498 and Store:547), even where the base register cannot carry an address tag: LoadPair/StorePair mask the SAME base register twice (:594-597 and :606-608), LoadLiteral masks an address that is a JIT-time constant (:171), and SP-relative accesses mask the stack pointer. Elide the mask where it is provably dead and put full elision behind a new default-off config flag. Mechanism and evidence: (1) LoadPair/StorePair: ApplyTbi is idempotent and the base register is identical for both halves, so the second mask recomputed the same value and burned an extra temp - allocator.h:109 states the 6-temp reserve exists precisely because "an SP-based LDP/STP needs exactly 6 GP temps (base + address + a TBI mask and a data/result temp per element)", the project's own gate test records exactly that (lite_translate_region_exec_tests.cc:6859-6866: "a pair op with an SP base needs 6 GP temps (base + address + a TBI mask and a data/result temp per element)"), so one mask per pair drops the LDP/STP worst case from 6 GP temps to 5; a 6->5 reserve cut would then rest on the LSE CAS path, which still needs all 6, so that stays a separate experiment. (2) LoadLiteral: target = GetInsnAddr() + offset is below GetGuestAddrRangeEnd() = 1<<47 (guest_state/arm64/guest_state_arch.cc:102-106), so bits [63:56] are zero by construction - no mask, and one temp fewer. (3) SP-relative: GetSp() (lite_translator.h:123-128) loads ThreadState.cpu.sp and AddImm() adds a signed immediate, so the address stays inside the 47-bit guest range; SP is never tagged by the arm64 Linux/Android ABI. Provenance is tracked per instruction in a 16-bit set (reset with the temps in FreeTempRegs, and on SetSp), so a temp cannot carry a stale claim into a later instruction. (4) BERBERIS_FLAGS=lite-tbi-elision (env var, read once via ConfigStr) drops the mask on every scalar load/store, i.e. also for guest pointers that could be tagged - correct on this target because the emulated CPU has no MTE and scudo only tags when MTE is present, but it converts a tagged base from ignored to faulting, so it stays off by default. Expected effect: 3-6% of cspf for the flag-on arm per the read-only survey (2 executed uops and 2 dependent address cycles off every scalar access; the mov is move-eliminated on this Haswell, the shl/shr are not); the default-on pair/literal subset is worth ~0.5-1% and may sit inside noise - the within-arm cspf spread is 10%, so judge medians of 5 windows at similar clamppct and call <2% flat. Gate: with the flag off (default) the 2291/2291 suite and the memory/register-map differential fuzz are unaffected because every default-on elision is an identity - the pair mask is applied once instead of twice and the literal address provably has a zero top byte. With the flag on, run the suite excluding *TaggedBase* (that one test pins the very semantics the flag trades away and is expected to fail); everything else must stay green.
+
+Root: repos/bt. Paths are a/<subtree> where the subtree is the contents of repos/bt (the AOSP tree frameworks/libs/binary_translation). Apply with `patch -p1 -d repos/bt` (or -p1 at repos/droiduin/target/bridge/src/frameworks/libs/binary_translation, which H-pipeline.sh selects automatically for cpu_emulation/* and base/* paths).
+
+Arm (one A/B, same session shape): apply+build+package+deploy, then measure two launches, one flag state each, because BERBERIS_FLAGS is read once per process. A: `droiduin run <pkg>` (flag off). B: `BERBERIS_FLAGS=lite-tbi-elision droiduin run <pkg>` (env is inherited by the translator; alternatively `setprop berberis.flags lite-tbi-elision` before launch, which overrides the ro. property). In both: click(575,617) into the driving scene, 78 s warm-up, 5 windows of 9 s with the same launch-to-measure delay, recording cspf and clamppct per sample (m2.sh/m3.sh); compare medians. Gates before the arm: default run 2291/2291 + fuzz; flag-on run `--gtest_filter='*LiteTranslateRegion*:*TierCoverage*:-*TaggedBase*'` all green (the excluded *TaggedBaseAddressIsIgnored* is expected to FAIL with the flag on - that is precisely the semantics the flag trades away, which is why it is off by default).
+
+Files: base/include/berberis/base/config_globals.h (new flag), base/config_globals.cc (flag name), cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h (flag init, SP provenance, Load/Store split), cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc (elision at Load/Store, one mask per pair, literal path).
+
+
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -93,6 +93,14 @@
+   // host seeds a synthetic bionic pthread record in the guest-state slot and
+   // hands it over from there. Never set it on a real bionic host.
+   kGlibcHostThreadIdHandoff,
++  // Drop the lite translator's top-byte mask on guest scalar load/store
++  // addresses. Guest pointers are then used verbatim, so this is only correct
++  // where the guest runtime never sets a tag in bits [63:56] of a pointer:
++  // with the flag on a tagged base faults instead of being ignored. MTE is
++  // absent on the emulated CPU and scudo only tags when MTE is present. Off by
++  // default; the provably tag-free bases (SP-relative, literal loads) are
++  // elided unconditionally.
++  kLiteTbiElision,
+   // endregion
+   kNumConfigFlags
+ };
+
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -179,6 +179,8 @@
+       return "disable-ir-check";
+     case kGlibcHostThreadIdHandoff:
+       return "glibc-host-thread-id-handoff";
++    case kLiteTbiElision:
++      return "lite-tbi-elision";
+     // endregion
+     case kNumConfigFlags:
+       break;
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -26,6 +26,7 @@
+ #include "berberis/assembler/common.h"
+ #include "berberis/assembler/x86_64.h"
+ #include "berberis/base/checks.h"
++#include "berberis/base/config_globals.h"
+ #include "berberis/base/macros.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+@@ -58,6 +59,7 @@
+         pc_(pc),
+         start_pc_(pc),
+         params_(params),
++        elide_tbi_(IsConfigFlagSet(kLiteTbiElision)),
+         is_region_end_reached_(false),
+         // track whether any SIMD/FP register was allocated.
+         // If not, this region can't have dirtied MXCSR exception bits, so the
+@@ -124,12 +126,16 @@
+     Register result = AllocTempReg();
+     int32_t offset = offsetof(ThreadState, cpu.sp);
+     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
++    // The stack pointer is never tagged by the arm64 ABI, so an address based
++    // on it needs no top-byte mask.
++    NoteTbiSafe(result);
+     return result;
+   }
+ 
+   void SetSp(Register value) {
+     int32_t offset = offsetof(ThreadState, cpu.sp);
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
++    tbi_safe_regs_.reset();
+   }
+ 
+   [[nodiscard]] Register GetImm(uint64_t imm) {
+@@ -222,6 +228,9 @@
+   void FreeTempRegs() {
+     gp_allocator_.FreeTemps();
+     simd_allocator_.FreeTemps();
++    // Temps are recycled after every instruction, so provenance recorded
++    // against a register is only valid inside the instruction that set it.
++    tbi_safe_regs_.reset();
+   }
+ 
+   // In-region self-loops (LiteTranslateParams::allow_in_region_loops).
+@@ -711,6 +720,11 @@
+   RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
+   Allocator<SimdRegister> simd_allocator_;
+   const LiteTranslateParams params_;
++  // lite-tbi-elision: drop the top-byte mask on every scalar load/store.
++  bool elide_tbi_;
++  // GP registers holding an address whose top byte is known zero right now
++  // (SP-derived); cleared with the temps at the end of each instruction.
++  std::bitset<16> tbi_safe_regs_;
+   bool is_region_end_reached_;
+   // see constructor comment.
+   bool fp_dirty_;
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -160,15 +160,17 @@
+   }
+ 
+   // LDR/LDRSW (literal): load from `[insn_addr + offset]`. The address
+-  // is constant at JIT time, so we materialize it via movabs and reuse
+-  // the standard Load() helper (which applies TBI, sets the recovery
+-  // point, and emits the size-appropriate movzx/movsx).
++  // is constant at JIT time, so we materialize it via movabs and use
++  // LoadNormalized directly: the address is below the 1<<47 guest limit
++  // (GetGuestAddrRangeEnd) and therefore has a zero top byte, so the TBI mask
++  // is dead, while the recovery point and the size-appropriate movzx/movsx
++  // are still emitted.
+   Register LoadLiteral(Decoder::LoadStoreSize size, bool is_signed, int64_t offset) {
+     GuestAddr target = GetInsnAddr() + offset;
+     Register addr = AllocTempReg();
+     as_.Movq(addr, target);
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-    return Load(size, is_signed, is_64bit_target, addr, 0);
++    return LoadNormalized(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
+   Register Bitfield(Decoder::BitfieldOpcode opcode, bool is_64bit,
+@@ -492,10 +494,44 @@
+     return tbi;
+   }
+ 
++  // Register provenance for the current instruction: a base whose bits
++  // [63:56] are known zero needs no mask. Only SP-relative addresses qualify,
++  // because GetSp() loads the stack pointer and AddImm() adds a signed
++  // immediate to it, so the address stays inside the 47-bit guest range.
++  void NoteTbiSafe(Register reg) {
++    if (reg == no_register) return;
++    const unsigned index = reg.GetPhysicalIndex();
++    if (index < tbi_safe_regs_.size()) {
++      tbi_safe_regs_.set(index);
++    }
++  }
++
++  bool IsTbiSafe(Register reg) const {
++    if (reg == no_register) return false;
++    const unsigned index = reg.GetPhysicalIndex();
++    return index < tbi_safe_regs_.size() &&
++           tbi_safe_regs_.test(index);
++  }
++
++  // True when the mask ApplyTbi() would emit on `base` is dead: the base is
++  // provably tag-free, or lite-tbi-elision drops it for every access.
++  bool CanElideTbi(Register base) const { return elide_tbi_ || IsTbiSafe(base); }
++
+   Register Load(Decoder::LoadStoreSize size, bool is_signed, bool is_64bit_target,
+                 Register base, int32_t offset) {
+-    // apply TBI mask before using base as memory operand.
+-    base = ApplyTbi(base);
++    if (!CanElideTbi(base)) {
++      base = ApplyTbi(base);
++    }
++    return LoadNormalized(size, is_signed, is_64bit_target, base, offset);
++  }
++
++  // The access itself; `base` must already be tag-normalized by the caller
++  // (Load/Store, LoadPair/StorePair, or LoadLiteral's constant address).
++  Register LoadNormalized(Decoder::LoadStoreSize size,
++                          bool is_signed,
++                          bool is_64bit_target,
++                          Register base,
++                          int32_t offset) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+@@ -543,8 +579,16 @@
+   }
+ 
+   void Store(Decoder::LoadStoreSize size, Register base, int32_t offset, Register data) {
+-    // apply TBI mask before using base as memory operand.
+-    base = ApplyTbi(base);
++    if (!CanElideTbi(base)) {
++      base = ApplyTbi(base);
++    }
++    StoreNormalized(size, base, offset, data);
++  }
++
++  void StoreNormalized(Decoder::LoadStoreSize size,
++                       Register base,
++                       int32_t offset,
++                       Register data) {
+     AssemblerBase::Label* recovery_label = as_.MakeLabel();
+     as_.SetRecoveryPoint(recovery_label);
+ 
+@@ -573,6 +617,11 @@
+     as_.Movq(result, base);
+     if (offset != 0) {
+       as_.Addq(result, offset);
++    }
++    // SP + signed immediate stays inside the 47-bit guest address range, so a
++    // tag-free base stays tag-free.
++    if (IsTbiSafe(base)) {
++      NoteTbiSafe(result);
+     }
+     return result;
+   }
+@@ -591,10 +640,17 @@
+     // Fix: load both halves into temps first, then commit both via SetReg.
+     // LDPSW sign-extends each 32-bit element into its 64-bit target register.
+     bool is_64bit_target = (size == Decoder::LoadStoreSize::k64bit) || is_signed;
+-    Register val1 = Load(size, is_signed, is_64bit_target, base, 0);
++    // Both halves use the same base register, so one mask serves both: the
++    // second ApplyTbi recomputed the same value and cost a temp (the SP
++    // LDP/STP reserve in allocator.h is sized for exactly that waste).
++    if (!CanElideTbi(base)) {
++      base = ApplyTbi(base);
++    }
+     if (!success()) return;
+-    Register val2 = Load(size, is_signed, is_64bit_target, base,
+-                         static_cast<int32_t>(scale));
++    Register val1 = LoadNormalized(size, is_signed, is_64bit_target, base, 0);
++    if (!success()) return;
++    Register val2 = LoadNormalized(size, is_signed, is_64bit_target, base,
++                                   static_cast<int32_t>(scale));
+     if (!success()) return;
+     if (rt1 != 31) SetReg(rt1, val1);
+     if (rt2 != 31) SetReg(rt2, val2);
+@@ -603,9 +659,14 @@
+   void StorePair(Decoder::LoadStoreSize size, Register base, int32_t offset,
+                  Register data1, Register data2, uint8_t scale) {
+     UNUSED(offset);  // Already applied by caller in semantics_player.
+-    Store(size, base, 0, data1);
++    // One mask for both halves; see LoadPair.
++    if (!CanElideTbi(base)) {
++      base = ApplyTbi(base);
++    }
+     if (!success()) return;
+-    Store(size, base, static_cast<int32_t>(scale), data2);
++    StoreNormalized(size, base, 0, data1);
++    if (!success()) return;
++    StoreNormalized(size, base, static_cast<int32_t>(scale), data2);
+   }
+ 
+   // Apply the correct 32->64 extension to the offset

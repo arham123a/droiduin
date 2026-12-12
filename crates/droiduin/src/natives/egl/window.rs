@@ -31,6 +31,17 @@ use crate::display::Subsurface;
 /// Pacing of headless window surfaces (pbuffers) at a swap interval above 0.
 const HEADLESS_FRAME: Duration = Duration::from_micros(16_667);
 
+/// The swap interval a window surface starts with: the app may change it with
+/// `eglSwapInterval`, but this is what it gets before it asks. `DROIDUIN_SWAP_INTERVAL`
+/// sets it (an experiment knob: 0 presents as fast as the app draws, which is the only
+/// way to see whether a title is limited by its own work or by vsync pacing).
+fn default_swap_interval() -> i32 {
+    match std::env::var("DROIDUIN_SWAP_INTERVAL") {
+        Ok(v) => v.trim().parse::<i32>().unwrap_or(1).max(0),
+        Err(_) => 1,
+    }
+}
+
 /// A window surface the app made on a SurfaceView's Surface.
 struct Window {
     sub: Arc<Subsurface>,
@@ -181,11 +192,16 @@ pub(in crate::natives) fn window_surface(
     };
     if !made.is_null() {
         let texture = sub.is_texture();
+        // Say the resolved interval once per surface, so a run can prove which pacing it got:
+        // the environment is replaced in-process (app_env::apply) and /proc/environ is an
+        // exec-time snapshot, so nothing outside the process can see this otherwise.
+        let interval = default_swap_interval();
+        eprintln!("I/droiduin: EGL surface swap interval {interval}");
         windows().insert(
             made as usize,
             Window {
                 sub,
-                interval: 1,
+                interval,
                 driver_interval_zeroed: false,
                 pbuffer: native.is_none(),
                 texture,
