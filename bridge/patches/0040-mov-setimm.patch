@@ -1,0 +1,350 @@
+Reason: two front-end lowerings that the decoded-shape census ranked first and second for hot arm64 code. (1) The ORR-with-ZR mov alias has no listener of its own: LogicalShiftedReg materialises src2 through EmitShift into a fresh temp, the player then calls SetRegOrIgnore on that temp, so every mov pays temp write + temp read into the destination (4 host insns with 0036 installed) and the W form is a 64-bit copy that never zero-extends. (2) Constant materialisation (MOVZ/MOVN/ADR/ADRP) and the BL/BLR link value go GetImm -> GPR temp -> GetThreadStateRegOffset copy, 2 host insns each, when the value can go straight into the mapped destination register. Add SetRegW/SetRegImm to every listener (lite: movl/movabs into the mapped GPR, temp+store only when spilled; heavy: GenPutImm when the imm fits else GetImm+GenPut; interpreter: mask/store) and lower the alias, MOVZ/MOVN, ADR/ADRP and the BL link in the player: mov 4->1 host insn, movz/movn/adr/adrp/bl 2->1, plus the W-form zero-extension becomes free. Model on DigitalisBench instructions:u per guest insn (measured before, then minus 3 per mov and 1 per bl): Int 2.3006 -> 1.9673 (-14.49%), Call 9.0028 -> 8.7171 (-3.17%), Branch/Neon/Fp/Mem/Syscall unchanged. Gate: the 2293 LiteTranslateRegion+TierCoverage tests plus 5 new exec tests (mov X/W, mov from xzr, bl link, adr/adrp) and a 1/8 register-31 bias in both integer fuzzers.
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
++++ b/frameworks/libs/binary_translation/cpu_emulation/decoder/include/berberis/decoder/arm64/semantics_player.h
+@@ -75,14 +75,31 @@
+       Register result = listener_->MoveWideKeep(current, args.imm, args.shift, args.is_64bit);
+       SetRegOrIgnore(args.dst, result);
+     } else {
+-      Register result = listener_->MoveWide(args.opcode, args.is_64bit, args.imm, args.shift);
+-      SetRegOrIgnore(args.dst, result);
++      // MOVZ/MOVN: the value is a pure function of the instruction, so write it
++      // straight into the destination instead of materialising a temp and
++      // copying it. The 32-bit forms keep the W-write zero-extension.
++      uint64_t value = static_cast<uint64_t>(args.imm) << args.shift;
++      if (args.opcode == Decoder::MoveWideOpcode::kMovn) {
++        value = ~value;
++      }
++      if (!args.is_64bit) {
++        value &= 0xFFFFFFFFULL;
++      }
++      if (args.dst != 31) {
++        listener_->SetRegImm(args.dst, value);
++      }
+     }
+   }
+ 
+   void PcRelAddr(const typename Decoder::PcRelAddrArgs& args) {
+-    Register result = listener_->PcRelAddr(args.is_adrp, args.offset);
+-    SetRegOrIgnore(args.dst, result);
++    if (args.dst == 31) {
++      return;  // Rd=31 discards the address.
++    }
++    const auto pc = listener_->GetInsnAddr();
++    const uint64_t page = static_cast<uint64_t>(pc) & ~static_cast<uint64_t>(0xFFF);
++    const uint64_t value =
++        args.is_adrp ? page + args.offset : static_cast<uint64_t>(pc) + args.offset;
++    listener_->SetRegImm(args.dst, value);
+   }
+ 
+   // LDR/LDRSW (literal) — PC-relative integer load. The listener
+@@ -106,9 +123,9 @@
+ 
+   void BranchImm(const typename Decoder::BranchImmArgs& args) {
+     if (args.is_link) {
+-      // BL: save return address in X30.
+-      Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
+-      listener_->SetReg(30, ret_addr);
++      // BL: save return address in X30. The value is known at translation time,
++      // so materialise it straight into X30 instead of a temp and a copy.
++      listener_->SetRegImm(30, listener_->GetInsnAddr() + 4);
+     }
+     listener_->Branch(args.offset);
+   }
+@@ -129,8 +146,7 @@
+       if (args.src == 30) {
+         target = listener_->Copy(target);
+       }
+-      Register ret_addr = listener_->GetImm(listener_->GetInsnAddr() + 4);
+-      listener_->SetReg(30, ret_addr);
++      listener_->SetRegImm(30, listener_->GetInsnAddr() + 4);
+     }
+     listener_->BranchRegister(target);
+   }
+@@ -265,6 +281,20 @@
+   }
+ 
+   void LogicalShiftedReg(const typename Decoder::LogicalShiftedRegArgs& args) {
++    // MOV (register) is ORR Xd, XZR, Xm. Lowering it as a logical op materialises
++    // XZR as a zero temp, copies the source into a result and ORs it; the alias
++    // is an exact copy, and the W form is a 32-bit write that zero-extends.
++    if (args.opcode == Decoder::LogicalShiftedRegOpcode::kOrr && !args.invert &&
++        args.src1 == 31 && args.shift_type == Decoder::ShiftType::kLsl &&
++        args.shift_amount == 0) {
++      Register src = GetRegOrZero(args.src2);
++      if (args.is_64bit) {
++        SetRegOrIgnore(args.dst, src);
++      } else {
++        SetRegWOrIgnore(args.dst, src);
++      }
++      return;
++    }
+     Register src1 = GetRegOrZero(args.src1);
+     Register src2 = GetRegOrZero(args.src2);
+     Register result = listener_->LogicalShiftedReg(args.opcode, args.is_64bit, args.invert,
+@@ -651,6 +681,14 @@
+     }
+   }
+ 
++  // Same, for a 32-bit write: the destination is zero-extended the way every
++  // ARM64 W write is (SetRegW), and reg 31 is the zero register.
++  void SetRegWOrIgnore(uint8_t reg, Register value) {
++    if (reg != 31) {
++      listener_->SetRegW(reg, value);
++    }
++  }
++
+   // ARM64: register 31 as stack pointer.
+   void SetRegOrSp(uint8_t reg, Register value) {
+     if (reg == 31) {
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.h
+@@ -116,6 +116,50 @@
+       // spill: pool full, write through to ThreadState
+       success_ = true;
+     }
++    int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
++    as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
++  }
++
++  // A 32-bit guest write: the upper half of the guest register is zeroed, as on
++  // ARM64. Movl does that for the mapped case; a 4-byte store into the spilled
++  // 8-byte ThreadState slot would leave the upper half stale, so zero-extend
++  // into a temp and store the whole slot.
++  void SetRegW(uint8_t reg, Register value) {
++    CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
++    if (!success()) return;
++    if (IsRegMappingEnabled()) {
++      auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
++      if (success()) {
++        as_.Movl(mapped_reg, value);
++        gp_maintainer_.NoticeModified(reg);
++        return;
++      }
++      success_ = true;
++    }
++    Register zero_extended = AllocTempReg();
++    if (!success()) return;
++    as_.Movl(zero_extended, value);
++    int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
++    as_.Movq({.base = Assembler::rbp, .disp = offset}, zero_extended);
++  }
++
++  // Write a translation-time constant into a guest register: one movabs instead
++  // of GetImm's temp plus a copy.
++  void SetRegImm(uint8_t reg, uint64_t imm) {
++    CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
++    if (!success()) return;
++    if (IsRegMappingEnabled()) {
++      auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
++      if (success()) {
++        as_.Movq(mapped_reg, imm);
++        gp_maintainer_.NoticeModified(reg);
++        return;
++      }
++      success_ = true;
++    }
++    Register value = AllocTempReg();
++    if (!success()) return;
++    as_.Movq(value, imm);
+     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
+     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+   }
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/frontend.h
++++ b/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/frontend.h
+@@ -144,6 +144,11 @@
+       builder_.GenPut(GetThreadStateRegOffset(reg), value);
+     }
+   }
++
++  // A 32-bit guest write zero-extends; a translation-time constant is stored as
++  // an immediate where the encoding allows it.
++  void SetRegW(uint8_t reg, Register value);
++  void SetRegImm(uint8_t reg, uint64_t imm);
+ 
+   [[nodiscard]] Register GetSp() {
+     Register dst = AllocTempReg();
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/frontend.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/heavy_optimizer/arm64/frontend.cc
+@@ -2965,6 +2965,38 @@
+     value &= 0xFFFFFFFFULL;
+   }
+   return std::get<0>(Gen<x86_64::MovqRegImm>(static_cast<int64_t>(value)));
++}
++
++// A 32-bit guest write: zero-extend into the guest register (ARM64 W write).
++void HeavyOptimizerFrontend::SetRegW(uint8_t reg, Register value) {
++  CHECK_LT(reg, kNumGuestRegs);
++  if (!success()) {
++    return;
++  }
++  Register zero_extended = AllocTempReg();
++  if (!success()) {
++    return;
++  }
++  builder_.Gen<x86_64::MovlRegReg>(zero_extended, value);
++  builder_.GenPut(GetThreadStateRegOffset(reg), zero_extended);
++}
++
++// Materialise a translation-time constant straight into the guest register.
++// MovqOpImm takes a sign-extended imm32; anything wider needs a temp.
++void HeavyOptimizerFrontend::SetRegImm(uint8_t reg, uint64_t imm) {
++  CHECK_LT(reg, kNumGuestRegs);
++  if (!success()) {
++    return;
++  }
++  if (static_cast<int64_t>(static_cast<int32_t>(imm)) == static_cast<int64_t>(imm)) {
++    builder_.GenPutImm(GetThreadStateRegOffset(reg), static_cast<int32_t>(imm));
++    return;
++  }
++  Register value = GetImm(imm);
++  if (!success()) {
++    return;
++  }
++  builder_.GenPut(GetThreadStateRegOffset(reg), value);
+ }
+ 
+ // MOVK: keep other bits of `current`, overwrite the 16-bit window at `shift`.
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/interpreter/arm64/interpreter.h
++++ b/frameworks/libs/binary_translation/cpu_emulation/interpreter/arm64/interpreter.h
+@@ -9529,6 +9529,23 @@
+     state_->cpu.x[reg] = value;
+   }
+ 
++  // A 32-bit guest write zero-extends into the 64-bit register.
++  void SetRegW(uint8_t reg, Register value) {
++    if (exception_raised_) {
++      return;
++    }
++    CHECK(reg < 31);
++    state_->cpu.x[reg] = value & 0xFFFFFFFFULL;
++  }
++
++  void SetRegImm(uint8_t reg, uint64_t imm) {
++    if (exception_raised_) {
++      return;
++    }
++    CHECK(reg < 31);
++    state_->cpu.x[reg] = imm;
++  }
++
+   Register GetSp() const {
+     return state_->cpu.sp;
+   }
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -2827,6 +2827,10 @@
+   auto gen = [&]() -> uint32_t {
+     uint32_t rd = rnd() % kMaxReg, rn = rnd() % kMaxReg, rm = rnd() % kMaxReg,
+              ra = rnd() % kMaxReg;
++    // Bias the ZR alias into both source fields so every XZR form — including
++    // `mov` (ORR Xd, XZR, Xm), cmp/cmn/tst and the 32-bit forms — is fuzzed.
++    if ((rnd() & 7) == 0) rn = 31;
++    if ((rnd() & 7) == 0) rm = 31;
+     uint32_t cond = rnd() % 14;        // omit AL(14)/NV(15)
+     uint32_t nzcv = rnd() % 16;
+     uint32_t imm12 = rnd() % 4096;
+@@ -4062,8 +4066,16 @@
+   auto gen = [&]() -> uint32_t {
+     const Op& o = ops[rnd() % kNum];
+     uint32_t e = o.enc & ~o.mask;
+-    if (o.mask & 0x1F0000) e |= static_cast<uint32_t>(rnd() % kMaxReg) << 16;
+-    if (o.mask & 0x3E0) e |= static_cast<uint32_t>(rnd() % kMaxReg) << 5;
++    // 1/8 of the operands take register 31, i.e. the ZR (or SP, for the
++    // add/sub-immediate forms) alias, which no generator used to reach.
++    if (o.mask & 0x1F0000) {
++      uint32_t rm = ((rnd() & 7) == 0) ? 31u : static_cast<uint32_t>(rnd() % kMaxReg);
++      e |= rm << 16;
++    }
++    if (o.mask & 0x3E0) {
++      uint32_t rn = ((rnd() & 7) == 0) ? 31u : static_cast<uint32_t>(rnd() % kMaxReg);
++      e |= rn << 5;
++    }
+     if (o.mask & 0x1F) e |= static_cast<uint32_t>(rnd() % kMaxReg);
+     return e;
+   };
+@@ -4118,6 +4130,79 @@
+     }
+   }
+   EXPECT_GT(regions_run, 1000) << "fuzzer translated too few regions to be meaningful";
++}
++
++// MOV (register) — ORR Xd, XZR, Xm. The alias is lowered as a plain copy, so the
++// 64-bit form must preserve every bit, the W form must zero-extend, the ZR
++// source must produce zero, and an in-place copy of a mapped register must be a
++// no-op. Before the alias these all went through a materialised zero temp, a
++// copy and an OR.
++TEST_F(Arm64LiteTranslateRegionTest, MovRegXFormIsPureCopy) {
++  static const uint32_t code[] = {
++      0xAA0103E0u,  // mov x0, x1
++      0xAA0203E2u,  // mov x2, x2   (in place, both mapped)
++  };
++  state_.cpu.x[0] = 0x1111111111111111ULL;
++  state_.cpu.x[1] = 0xDEADBEEF01234567ULL;
++  state_.cpu.x[2] = 0xCAFEF00D89ABCDEFULL;
++  ASSERT_TRUE(Run(code, ToGuestAddr(&code[0]) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[0], 0xDEADBEEF01234567ULL);
++  EXPECT_EQ(state_.cpu.x[1], 0xDEADBEEF01234567ULL);
++  EXPECT_EQ(state_.cpu.x[2], 0xCAFEF00D89ABCDEFULL);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, MovRegWFormZeroExtends) {
++  static const uint32_t code[] = {
++      0x2A0103E0u,  // mov w0, w1
++      0x2A0203E2u,  // mov w2, w2
++  };
++  state_.cpu.x[0] = 0xFFFFFFFFFFFFFFFFULL;
++  state_.cpu.x[1] = 0xDEADBEEF00000005ULL;
++  state_.cpu.x[2] = 0xDEADBEEF00000007ULL;
++  ASSERT_TRUE(Run(code, ToGuestAddr(&code[0]) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[0], 0x5ULL);
++  EXPECT_EQ(state_.cpu.x[2], 0x7ULL);
++}
++
++TEST_F(Arm64LiteTranslateRegionTest, MovRegFromZrZeroes) {
++  static const uint32_t code[] = {
++      0xAA1F03E0u,  // mov x0, xzr
++      0x2A1F03E2u,  // mov w2, wzr
++  };
++  state_.cpu.x[0] = 0xDEADBEEFDEADBEEFULL;
++  state_.cpu.x[2] = 0xDEADBEEFDEADBEEFULL;
++  ASSERT_TRUE(Run(code, ToGuestAddr(&code[0]) + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[0], 0ULL);
++  EXPECT_EQ(state_.cpu.x[2], 0ULL);
++}
++
++// BL materialises the return address straight into X30; the region exits to the
++// branch target with X30 == pc + 4.
++TEST_F(Arm64LiteTranslateRegionTest, BlSavesX30) {
++  static const uint32_t code[] = {
++      0x94000002u,  // bl +8
++      kNop,
++      kNop,
++  };
++  const GuestAddr base = ToGuestAddr(&code[0]);
++  state_.cpu.x[30] = 0xDEADBEEFDEADBEEFULL;
++  ASSERT_TRUE(Run(code, base + 8));
++  EXPECT_EQ(state_.cpu.x[30], base + 4);
++}
++
++// ADR/ADRP materialise the instruction address (or its 4K page) into the
++// destination, both constant at translation time.
++TEST_F(Arm64LiteTranslateRegionTest, AdrAdrpMaterialize) {
++  static const uint32_t code[] = {
++      0x90000000u,  // adrp x0, #0
++      0x10000001u,  // adr  x1, #0 (0x10000000 is adr x0: Rd is bits [4:0])
++  };
++  const GuestAddr base = ToGuestAddr(&code[0]);
++  state_.cpu.x[0] = 0xDEADBEEFDEADBEEFULL;
++  state_.cpu.x[1] = 0xDEADBEEFDEADBEEFULL;
++  ASSERT_TRUE(Run(code, base + sizeof(code)));
++  EXPECT_EQ(state_.cpu.x[0], base & ~static_cast<GuestAddr>(0xFFF));
++  EXPECT_EQ(state_.cpu.x[1], base + 4);
+ }
+ 
+ // Differential fuzzer for the remaining unfuzzed ops seen disassembling Helium's
