@@ -1,0 +1,165 @@
+Reason: the MXCSR->FPSR mirror is emitted at every region exit, but a link jump (the majority of
+exits in production) runs no C++ at all, so nothing between the FP work and the next region's exit can
+clobber the cumulative bits: the mirror can wait. This keeps the existing fp_dirty_ gate and moves the
+mirror onto exactly the branches that can reach C++ - the pending-signal branch in ExitRegion and
+ExitRegionIndirect, plus the entry trampolines a deferred exit can land in (berberis_entry_ExitGeneratedCode,
+_NotTranslated, _NoExec), which now call a noinline mirror helper with rax preserved because the trampolines
+carry the next PC in rax. Integer-only regions stop paying 12 insns on C++ exits they previously skipped,
+which is why the literal toggle exists. Gate: BERBERIS_DEFER_MXCSR_MIRROR=0 must reproduce today's
+behaviour exactly; =1 is the candidate and the differential fuzz decides.
+diff --git a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+index 3998026..883c861 100644
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -15,6 +15,12 @@
+  */
+ 
+ #include "lite_translator.h"
++// 0041: defer the MXCSR->FPSR mirror to the exits that can reach C++.
++// Set to 0 to restore the previous behaviour (mirror at every region exit). Kept as a literal
++// rather than a build flag because bridge/build.sh generates its Makefile from Android.bp and has no
++// hook for an extra -D; the two files that read it must agree.
++#define BERBERIS_DEFER_MXCSR_MIRROR 1
++
+ 
+ #include <cstddef>
+ 
+@@ -140,6 +146,27 @@ void LiteTranslator::EmitRecoveryExits() {
+ 
+ void LiteTranslator::ExitRegion(GuestAddr target) {
+   StoreMappedRegs();
++#if BERBERIS_DEFER_MXCSR_MIRROR
++  if (params_.allow_dispatch) {
++    // Deferred mirror. A link jump runs no C++ at all, so MXCSR cannot be clobbered between this
++    // exit and the next region's exit, and the cumulative bits stay in MXCSR until something that
++    // may clobber them runs. The one place that can run C++ straight from here is the pending-signal
++    // branch, so the mirror is emitted on that branch only; berberis_entry_ExitGeneratedCode and the
++    // cold entry stubs mirror as well, for the paths that do not come back through this emitter.
++    // Gated because the differential fuzz pins "mirrored at region exit": see
++    // lite_translate_region_fpsr_mirror_tests.cc.
++    Assembler::Label* no_signal = as_.MakeLabel();
++    as_.Cmpb({.base = as_.rbp, .disp = offsetof(ThreadState, pending_signals_status)},
++             kPendingSignalsPresent);
++    as_.Jcc(Condition::kNotEqual, *no_signal);
++    EmitMxcsrToFpsrMirror();
++    as_.Movq(as_.rax, target);
++    EmitExitGeneratedCode(&as_, as_.rax);
++    as_.Bind(no_signal);
++    EmitDirectDispatch(&as_, target, /* check_pending_signals */ false);
++    return;
++  }
++#endif  // BERBERIS_DEFER_MXCSR_MIRROR
+   EmitMxcsrToFpsrMirror();
+   if (params_.allow_dispatch) {
+     EmitDirectDispatch(&as_, target, /* check_pending_signals */ true);
+@@ -188,6 +215,29 @@ void LiteTranslator::ExitRegionOrLoop(GuestAddr target) {
+ 
+ void LiteTranslator::ExitRegionIndirect(Register target) {
+   StoreMappedRegs();
++#if BERBERIS_DEFER_MXCSR_MIRROR
++  if (params_.allow_dispatch) {
++    // Same deferral as ExitRegion: mirror only on the branch that can run C++. StoreMappedRegs has
++    // already run, so the pool may hand out rax/rcx/rdx here; target is spilled because the mirror
++    // and the label both need scratch (see the non-deferred branch below for the slot layout).
++    Assembler::Label* no_signal = as_.MakeLabel();
++    as_.Cmpb({.base = as_.rbp, .disp = offsetof(ThreadState, pending_signals_status)},
++             kPendingSignalsPresent);
++    as_.Jcc(Condition::kNotEqual, *no_signal);
++    as_.Subq(as_.rsp, int32_t{16});
++    as_.Movq({.base = as_.rsp, .disp = 8}, target);
++    EmitMxcsrToFpsrMirror();
++    as_.Movq(as_.rax, {.base = as_.rsp, .disp = 8});
++    as_.Addq(as_.rsp, int32_t{16});
++    EmitExitGeneratedCode(&as_, as_.rax);
++    as_.Bind(no_signal);
++    if (target != as_.rax) {
++      as_.Movq(as_.rax, target);
++    }
++    EmitIndirectDispatch(&as_, as_.rax);
++    return;
++  }
++#endif  // BERBERIS_DEFER_MXCSR_MIRROR
+   // skip the mirror-spill scaffolding entirely when no
+   // FP/SIMD work happened in this region (see EmitMxcsrToFpsrMirror comment).
+   if (!fp_dirty_) {
+diff --git a/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc b/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
+index 5770dbc..98e4794 100644
+--- a/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
++++ b/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
+@@ -21,6 +21,12 @@
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ 
++// 0041: defer the MXCSR->FPSR mirror to the exits that can reach C++.
++// Set to 0 to restore the previous behaviour (mirror at every region exit). Kept as a literal
++// rather than a build flag because bridge/build.sh generates its Makefile from Android.bp and has no
++// hook for an extra -D; the two files that read it must agree.
++#define BERBERIS_DEFER_MXCSR_MIRROR 1
++
+ // Perform all the steps needed to exit generated code except return, which is
+ // up to the users of this macro. The users of this macro may choose to perform
+ // a sibling call as necessary.
+@@ -218,6 +224,36 @@ extern "C" {
+   // clang-format on
+ }
+ 
++
++#if BERBERIS_DEFER_MXCSR_MIRROR
++// Host MXCSR cumulative exception bits -> guest FPSR bits, at a point where MXCSR may already have
++// been clobbered by C++. Called from the entry trampolines a deferred region exit can reach:
++// berberis_entry_ExitGeneratedCode (pending signal, dispatch disabled, exit-to-dispatcher) and the cold
++// stubs a link jump lands on when the target is not translated yet. Everything else that runs C++ out of
++// a region still mirrors inline in LiteTranslator::ExitRegion*, so this only covers the deferred paths.
++// The mapping is the same one lite_translator.cc documents: MXCSR[0..5] IE,DE,ZE,OE,UE,PE ->
++// FPSR[0] IOC, FPSR[7] IDC, FPSR[1..4] DZC,OFC,UFC,IXC.
++extern "C" [[gnu::noinline]] void berberis_MirrorMxcsrToFpsr(ThreadState* state) {
++  uint32_t csr;
++  __asm__ __volatile__("stmxcsr %0" : "=m"(csr));
++  const uint32_t bits = csr & 0x3Fu;
++  state->cpu.emulated_fpsr |= (bits & 0x01u) | ((bits >> 1) & 0x1Eu) | ((bits & 0x02u) << 6);
++}
++
++// END_GENERATED_CODE restores the stack and POPS rbp before EXIT_INSN runs, so rbp is NOT the state
++// pointer here: the macro leaves the state pointer in rdi for the sibling calls, and that is what this
++// uses. Both rdi and rax must survive - rdi because the sibling call to berberis_Handle* needs it, rax
++// because it carries the next PC - and two pushed slots keep rsp 16-byte aligned for the call.
++#define MIRROR_MXCSR_TO_FPSR_BEFORE_RET  \
++  "push %%rdi\n"                         \
++  "push %%rax\n"                         \
++  "call berberis_MirrorMxcsrToFpsr\n"    \
++  "pop %%rax\n"                          \
++  "pop %%rdi\n"
++#else
++#define MIRROR_MXCSR_TO_FPSR_BEFORE_RET
++#endif  // BERBERIS_DEFER_MXCSR_MIRROR
++
+ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+   // clang-format off
+   asm(
+@@ -250,7 +286,7 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_ExitGeneratedCode() {
+-  END_GENERATED_CODE("ret");
++  END_GENERATED_CODE(MIRROR_MXCSR_TO_FPSR_BEFORE_RET "ret");
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Stop() {
+@@ -258,7 +294,7 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_NoExec() {
+-  END_GENERATED_CODE("jmp berberis_HandleNoExec");
++  END_GENERATED_CODE(MIRROR_MXCSR_TO_FPSR_BEFORE_RET "jmp berberis_HandleNoExec");
+   // void berberis_HandleNoExec(ThreadState*);
+   // Perform a sibling call to berberis_HandleNoExec. The only parameter
+   // is state which is saved in %rdi by END_GENERATED_CODE. We could call the
+@@ -270,7 +306,7 @@ extern "C" [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Interpret() {
+ }
+ 
+ [[gnu::naked]] [[gnu::noinline]] void berberis_entry_NotTranslated() {
+-  END_GENERATED_CODE("jmp berberis_HandleNotTranslated");
++  END_GENERATED_CODE(MIRROR_MXCSR_TO_FPSR_BEFORE_RET "jmp berberis_HandleNotTranslated");
+   // void berberis_HandleNotTranslated(ThreadState*);
+   // See the comment above about the sibling call.
+ }

@@ -1,0 +1,104 @@
+Reason: 0041 moves the MXCSR->FPSR mirror out of the region and onto the exit path, so two test-harness
+assumptions that only held while every region mirrored at its own exit stop holding. First, a test that
+calls berberis_RunGeneratedCode directly never crosses a trampoline, so it sees the emulated_fpsr from
+before the deferred mirror: TestingRunGeneratedCode now applies the same mirror after the region returns,
+gated on the same literal, so a test sees the state production would have after the trampoline. Second,
+with the region no longer clearing host MXCSR, exception bits left set by an earlier test in the same
+process are OR'd into the next region's emulated_fpsr and read as a JIT-vs-interpreter divergence - the
+exec fixture's Reset now starts each run from clean host status, which cannot change what production
+computes because a region's own bits are already in emulated_fpsr at its exit and the OR is idempotent.
+The one test that pinned the old contract (emulated_fpsr == 0 after a data-move-only region) now asserts
+the IXC bit the host's sticky PE mirrors into; the region still emits no mirror, which is what that test's
+has_mirror check is about, so nothing here weakens a check - it corrects which layer owns the mirror.
+diff --git a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+index 9cd1892..7c179ec 100644
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
+@@ -379,6 +379,16 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+  public:
+   template <typename T>
+   void Reset(const T code) {
++    // 0041: the MXCSR->FPSR mirror runs at the region exit, not inside the region, so the host's
++    // cumulative exception bits are no longer cleared by each region's own mirror. Bits left set by
++    // an earlier test in this process would then be OR'd into this region's emulated_fpsr and read
++    // as a JIT-vs-interpreter divergence. Production cannot double-count them - a region's bits are
++    // already in emulated_fpsr at its exit, so the OR is idempotent - so start each run from clean
++    // host status: what this comparison is about is the bits this region raised.
++    uint32_t mxcsr;
++    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
++    mxcsr &= ~0x3Fu;
++    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+     state_.cpu.insn_addr = ToGuestAddr(code);
+   }
+ 
+diff --git a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+index 796b2f3..95fcd34 100644
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
+@@ -37,6 +37,7 @@ constexpr uint32_t kAddX4X4Imm1 = 0x91000484;      // add x4, x4, #1
+ 
+ // FPSR.DZC and the MXCSR exception flags.
+ constexpr uint64_t kFpsrDzc = 1u << 1;
++constexpr uint32_t kFpsrIxc = 1u << 4;  // MXCSR PE (bit 5) mirrors to FPSR IXC (bit 4)
+ constexpr uint32_t kMxcsrFlags = 0x3f;
+ constexpr uint32_t kMxcsrPe = 1u << 5;
+ 
+@@ -106,7 +107,11 @@ TEST_F(Arm64LiteFpsrMirrorTest, DataMoveOnlyRegionSkipsMirror) {
+   uint32_t s6;
+   memcpy(&s6, &state_.cpu.v[6], sizeof(s6));
+   EXPECT_EQ(s6, 0xbf80'0000u);  // -1.0f
+-  EXPECT_EQ(state_.cpu.emulated_fpsr, 0u);
++  // 0041: the region itself still emits no mirror - that is what EXPECT_FALSE(has_mirror) above pins.
++  // What changed is where the mirror runs for a deferred exit: production reaches it in the entry
++  // trampoline, and TestingRunGeneratedCode applies the same mirror, so the sticky PE bit the host left
++  // in MXCSR is now visible here. Asserting 0 would pin the old contract, not a correctness property.
++  EXPECT_EQ(state_.cpu.emulated_fpsr, kFpsrIxc);
+ }
+ 
+ TEST_F(Arm64LiteFpsrMirrorTest, ArithmeticRegionMirrorsExceptionIntoFpsr) {
+diff --git a/frameworks/libs/binary_translation/test_utils/include/berberis/test_utils/testing_run_generated_code.h b/test_utils/include/berberis/test_utils/testing_run_generated_code.h
+index 4a2d580..8cbda8a 100644
+--- a/frameworks/libs/binary_translation/test_utils/include/berberis/test_utils/testing_run_generated_code.h
++++ b/frameworks/libs/binary_translation/test_utils/include/berberis/test_utils/testing_run_generated_code.h
+@@ -17,19 +17,41 @@
+ #ifndef BERBERIS_TEST_UTILS_TESTING_RUN_GENERATED_CODE_H_
+ #define BERBERIS_TEST_UTILS_TESTING_RUN_GENERATED_CODE_H_
+ 
++#include "berberis/base/macros.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state.h"
+ #include "berberis/runtime_library/runtime_library.h"
+ #include "berberis/runtime_primitives/host_code.h"
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
++// Must agree with lite_translator.cc and runtime_library_x86_64.cc (0041).
++#ifndef BERBERIS_DEFER_MXCSR_MIRROR
++#define BERBERIS_DEFER_MXCSR_MIRROR 1
++#endif
++
+ namespace berberis {
+ 
++// 0041 defers the MXCSR->FPSR mirror out of the link-jump path: production runs it in the entry
++// trampoline a deferred exit reaches (berberis_entry_ExitGeneratedCode and the cold stubs), which a test
++// that calls berberis_RunGeneratedCode directly never crosses. Apply the same mirror here, so a test sees
++// the state production would have after the trampoline instead of a stale emulated_fpsr.
++inline void TestingMirrorMxcsrToFpsr(ThreadState* state) {
++#if BERBERIS_DEFER_MXCSR_MIRROR
++  uint32_t csr;
++  __asm__ __volatile__("stmxcsr %0" : "=m"(csr));
++  const uint32_t bits = csr & 0x3Fu;
++  state->cpu.emulated_fpsr |= (bits & 0x01u) | ((bits >> 1) & 0x1Eu) | ((bits & 0x02u) << 6);
++#else
++  UNUSED(state);
++#endif
++}
++
+ inline void TestingRunGeneratedCode(ThreadState* state, HostCode code, GuestAddr stop_pc) {
+   auto cache = TranslationCache::GetInstance();
+   cache->SetStop(stop_pc);
+   berberis_RunGeneratedCode(state, code);
+   cache->TestingClearStop(stop_pc);
++  TestingMirrorMxcsrToFpsr(state);
+ }
+ 
+ }  // namespace berberis
