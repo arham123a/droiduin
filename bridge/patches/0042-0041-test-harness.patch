@@ -3,34 +3,74 @@ assumptions that only held while every region mirrored at its own exit stop hold
 calls berberis_RunGeneratedCode directly never crosses a trampoline, so it sees the emulated_fpsr from
 before the deferred mirror: TestingRunGeneratedCode now applies the same mirror after the region returns,
 gated on the same literal, so a test sees the state production would have after the trampoline. Second,
-with the region no longer clearing host MXCSR, exception bits left set by an earlier test in the same
-process are OR'd into the next region's emulated_fpsr and read as a JIT-vs-interpreter divergence - the
-exec fixture's Reset now starts each run from clean host status, which cannot change what production
-computes because a region's own bits are already in emulated_fpsr at its exit and the OR is idempotent.
+with the region no longer clearing host MXCSR, exception bits set by anything else in the process - any
+inexact FP arithmetic sets PE, so this is nearly always - are OR'd into a fresh ThreadState and read as a
+JIT-vs-interpreter divergence. The exec fixture and the dispatch fixture therefore start each run from
+clean host status through one shared helper; production cannot double-count the bits because a region's
+own are already in emulated_fpsr at its exit, so the OR there is idempotent. The dispatch fixture matters
+on its own: Arm64LiteTranslateRegionDispatchTest.MaplibreSsoDtorRegionDispatchFullStateDiff reads
+emulated_fpsr 16 (IXC, from a stale PE) against the interpreter's 0 when run alone, and passed in the full
+suite only because an earlier test happened to leave MXCSR clean - an order dependence, not a contract.
 The one test that pinned the old contract (emulated_fpsr == 0 after a data-move-only region) now asserts
 the IXC bit the host's sticky PE mirrors into; the region still emits no mirror, which is what that test's
 has_mirror check is about, so nothing here weakens a check - it corrects which layer owns the mirror.
 diff --git a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-index 9cd1892..7c179ec 100644
+index 9cd1892..2451266 100644
 --- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
 +++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_exec_tests.cc
-@@ -379,6 +379,16 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
+@@ -375,10 +375,28 @@ inline constexpr uint32_t kMaplibreDoInWrapper[] = {
+     0x9100c3ffU, 0xd503201fU, 0xd65f03c0U,
+ };
+ 
++namespace {
++
++// 0041 defers the MXCSR->FPSR mirror to the region exit, so the host's sticky exception bits are no
++// longer cleared by each region's own mirror. A bit set by anything else in the process (any inexact
++// FP arithmetic anywhere sets PE) would then be OR'd into a fresh ThreadState and read as a
++// JIT-vs-interpreter divergence - which is why these fixtures start each run from clean host status.
++// Production cannot double-count the bits: a region's own are already in emulated_fpsr at its exit,
++// so the OR there is idempotent.
++void ClearMxcsrExceptionBits() {
++  uint32_t mxcsr;
++  __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
++  mxcsr &= ~0x3Fu;
++  __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
++}
++
++}  // namespace
++
+ class Arm64LiteTranslateRegionTest : public ::testing::Test {
   public:
    template <typename T>
    void Reset(const T code) {
-+    // 0041: the MXCSR->FPSR mirror runs at the region exit, not inside the region, so the host's
-+    // cumulative exception bits are no longer cleared by each region's own mirror. Bits left set by
-+    // an earlier test in this process would then be OR'd into this region's emulated_fpsr and read
-+    // as a JIT-vs-interpreter divergence. Production cannot double-count them - a region's bits are
-+    // already in emulated_fpsr at its exit, so the OR is idempotent - so start each run from clean
-+    // host status: what this comparison is about is the bits this region raised.
-+    uint32_t mxcsr;
-+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
-+    mxcsr &= ~0x3Fu;
-+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
++    ClearMxcsrExceptionBits();
      state_.cpu.insn_addr = ToGuestAddr(code);
    }
  
+@@ -36613,6 +36631,7 @@ class Arm64LiteTranslateRegionDispatchTest : public ::testing::Test {
+                                   GuestCodeEntry::Kind::kLiteTranslated,
+                                   {host_code, machine_code.install_size()});
+ 
++    ClearMxcsrExceptionBits();
+     TestingRunGeneratedCode(&state_, AsHostCode(host_code), expected_stop_addr);
+     EXPECT_EQ(state_.cpu.insn_addr, expected_stop_addr);
+ 
+@@ -36664,6 +36683,7 @@ class Arm64LiteTranslateRegionDispatchTest : public ::testing::Test {
+       cur = stop_pc;
+     }
+ 
++    ClearMxcsrExceptionBits();
+     TestingRunGeneratedCode(&state_, AsHostCode(first_host_code), expected_stop_addr);
+     EXPECT_EQ(state_.cpu.insn_addr, expected_stop_addr);
+ 
+@@ -36735,6 +36755,7 @@ TEST_F(Arm64LiteTranslateRegionDispatchTest, MaplibreSsoDtorRegionDispatchFullSt
+   cache->SetTranslatedAndUnlock(code_end, tentry, 4, GuestCodeEntry::Kind::kSpecialHandler,
+                                 {kEntryExitGeneratedCode, 0});
+ 
++  ClearMxcsrExceptionBits();
+   TestingRunGeneratedCode(&state_, AsHostCode(host_code), code_end);
+   CPUState jit;
+   memcpy(&jit, &state_.cpu, sizeof(CPUState));
 diff --git a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc b/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
 index 796b2f3..95fcd34 100644
 --- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translate_region_fpsr_mirror_tests.cc
