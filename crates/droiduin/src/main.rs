@@ -29,6 +29,7 @@ mod camera;
 mod cds;
 mod components;
 mod consent;
+mod swapcount;
 mod crash;
 mod credential_selector;
 mod dbus_proxy;

@@ -648,6 +648,9 @@ impl Backend for Vulkan {
         // SAFETY: the image was acquired by `canvas` and its rendering is fenced by `rendered`.
         match unsafe { self.gpu.swapchain_fn.queue_present(self.gpu.queue, &info) } {
             Ok(suboptimal) => {
+                // droiduin's own present to the compositor: MAILBOX never blocks, and `wl_surface.frame`
+                // is the only throttle, so this rate is the rate frames reach the screen (see swapcount).
+                crate::swapcount::tick();
                 win.stale |= suboptimal;
                 Ok(true)
             }
