@@ -84,7 +84,9 @@ if [ "$(cat "$SRC/.done" 2>/dev/null)" != "$STAMP" ]; then
   mkdir -p "$BT/glibc_host"; cp -r "$B/glibc_host/proxy_libc" "$B/glibc_host/proxy_ndk" "$B/glibc_host/jni_bridge" "$BT/glibc_host/"
   python3 -I "$B/tools/ndk_forward.py" "$SRC" "$BT/glibc_host/proxy_ndk"
   for p in "$B"/patches/*.patch; do [ -f "$p" ] || continue
-    echo "patch $(basename "$p"): $(sed -n 's/^Reason: //p' "$p" | head -1)"; patch -s -p1 -d "$SRC" < "$p"; done
+    # -f: a failed hunk must fail the build, never fall through to asking which file to patch - stdin
+    # is the patch itself, so an interactive answer would eat the next Reason line and corrupt the tree.
+    echo "patch $(basename "$p"): $(sed -n 's/^Reason: //p' "$p" | head -1)"; patch -s -f -p1 -d "$SRC" < "$p"; done
   echo "$STAMP" > "$SRC/.done"
 fi
 

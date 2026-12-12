@@ -1,0 +1,29 @@
+Reason: 0041's trampoline mirror calls berberis_MirrorMxcsrToFpsr from a point where END_GENERATED_CODE
+has already popped r15/r14/r13/r12/rbx/rbp, so rsp sits at 8 (mod 16) - the alignment a callee sees after
+a call, not the 16-byte boundary a caller must issue one from. The two pushes preserved that value
+instead of correcting it, and 0041's comment claimed the opposite of what the code did. The helper is a
+leaf with no aligned SSE today, so nothing has faulted, but any spill of an xmm register into an
+alignment-sensitive slot would. An 8-byte gap around the call puts the call site on the ABI boundary and
+leaves the helper's entry state exactly as the ABI specifies; it costs two instructions on the deferred
+path only. The comment now states the arithmetic instead of asserting the conclusion.
+diff --git a/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc b/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
+--- a/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
++++ b/frameworks/libs/binary_translation/runtime/runtime_library/runtime_library_x86_64.cc
+@@ -243,11 +243,16 @@
+ // END_GENERATED_CODE restores the stack and POPS rbp before EXIT_INSN runs, so rbp is NOT the state
+ // pointer here: the macro leaves the state pointer in rdi for the sibling calls, and that is what this
+ // uses. Both rdi and rax must survive - rdi because the sibling call to berberis_Handle* needs it, rax
+-// because it carries the next PC - and two pushed slots keep rsp 16-byte aligned for the call.
++// because it carries the next PC. END_GENERATED_CODE's six pops leave rsp at 8 (mod 16), which is where
++// a callee finds it after a call, not where a caller may issue one: the two pushes keep that alignment
++// for the helper's own frame, and the 8-byte gap around the call puts the call site back on the ABI's
++// 16-byte boundary, so the helper is entered with rsp at 8 (mod 16) as the ABI requires.
+ #define MIRROR_MXCSR_TO_FPSR_BEFORE_RET  \
+   "push %%rdi\n"                         \
+   "push %%rax\n"                         \
++  "sub $8, %%rsp\n"                      \
+   "call berberis_MirrorMxcsrToFpsr\n"    \
++  "add $8, %%rsp\n"                      \
+   "pop %%rax\n"                          \
+   "pop %%rdi\n"
+ #else
