@@ -1,0 +1,35 @@
+Reason: 0050's inline cache becomes the default. The gate is green in both flag states (Arm64Lite* 2310
+tests 0 failures 1 disabled 0 errors, *RegMapDifferentialFuzz* 5/5, twice) and the ABAB A/B - four windows
+per arm, loads 5.7-8.4 against 6.9-8.4, i.e. overlapping - separates on the tail with non-overlapping
+ranges: work p90 16.785 -> 16.605, p99 19.355 -> 18.605, frames over the vsync budget 156 -> 124.5 of
+~1300 (12.0% -> 9.5%). The median is flat, which is what a fixed per-exit cost reduction should look like;
+the tail is where this mission's hitch problem lives. The flag stays available in both directions: the
+parser now accepts "no-<name>" to clear any default-on flag, so BERBERIS_FLAGS=no-inline-cache-dispatch
+restores the old behaviour without a rebuild, and the desktop race remains the unmeasured regime.
+diff --git a/frameworks/libs/binary_translation/base/config_globals.cc b/frameworks/libs/binary_translation/base/config_globals.cc
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -193,15 +193,21 @@
+ std::bitset<kNumConfigFlags> MakeConfigFlagsSet() {
+   ConfigStr var("BERBERIS_FLAGS", "ro.berberis.flags");
+   std::bitset<kNumConfigFlags> flags_set;
++  // 0051: the dispatch inline cache is on by default. It measured p90 -0.18 ms and p99 -0.75 ms at
++  // matched load with non-overlapping arm ranges, and the gate is green in both states; a flag named
++  // "no-<name>" turns it (or any other default-on flag) back off.
++  flags_set.set(kInlineCacheDispatch);
+   if (!var.get()) {
+     return flags_set;
+   }
+   auto token_vector = Split(var.get(), ",");
+   for (const auto& token : token_vector) {
+     bool found = false;
++    const bool negated = token.size() > 3 && token.compare(0, 3, "no-") == 0;
++    const std::string name = negated ? token.substr(3) : token;
+     for (int flag = 0; flag < kNumConfigFlags; flag++) {
+-      if (token == ToString(ConfigFlag(flag))) {
+-        flags_set.set(flag);
++      if (name == ToString(ConfigFlag(flag))) {
++        flags_set.set(flag, !negated);
+         found = true;
+         break;
+       }
