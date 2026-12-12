@@ -1,0 +1,166 @@
+Reason: LEA for ADD/SUB (immediate) - rebased and renumbered. Authored as "0041-lea-addsub" against the p40
+chain (0039 TBI provenance + 0040 mov/setimm), which is why its own notes call it 0041 and call F2 0042;
+0041 was taken by the MXCSR mirror deferral and 0042/0043 by that increment's harness and alignment, so this
+lands as 0044, after 0043 and before 0050 in chain order. It touches lite_translator_integer_ctrl.inc only,
+which none of 0041/0042/0043/0050 modify, and it applies with zero fuzz and zero offset to the exported tree
+that already carries those four. Expected ~0.1 ms/frame; not yet built or measured on this chain.
+
+Rebase note - the only conflict with p40 was AddImm, where 0039 added the IsTbiSafe/NoteTbiSafe provenance hand-off. The hand-off stays AFTER the LEA (it is unchanged trailing context in the hunk below): the LEA computes in `result` the same base+offset value the old Movq+Addq did, so a tag-free base yields a tag-free result exactly as before, and a base that was not tag-safe is not noted. Nothing else in 0039 or 0040 touches this file, and 0040's SetRegW/SetRegImm live in lite_translator.h, so there is no other overlap.
+
+Ordering with F2: B must go first (0041), F2 second (0042). B rewrites how the address/sum is computed inside AddImm/AddSubImm/LoadReg; F2 (SetRegImm/SetRegW call sites) rewrites how a constant reaches a guest register, and any F2 hunk generated against the p41 tree then carries B's LEA lines as ordinary context. Generated the other way round, B would have to be re-derived from scratch (it is this work) and F2's new call sites would have to re-learn AddImm's one-temp, no-flag contract. Two more reasons: F2 is not written yet, so writing it against p41 costs nothing, and keeping B first keeps its measured delta attributable.
+
+Verification: applies with zero fuzz and zero offset to the exported p40 tree and to target/bridge/src (target/bridge/src/.../lite_translator_integer_ctrl.inc is byte-identical to the export). Gate: 2291/2291 under '*LiteTranslateRegion*:*TierCoverage*' plus the five *RegMapDifferentialFuzz tests, then the three memory differentials that are the only coverage of the LoadReg/StoreReg and AddImm hunks: Arm64MemoryDifferentialFuzz.RegisterOffsetAddressing, .PrePostIndexWriteback, .LoadStorePair. Judge on retired instructions first (expect -4..-8%) and cspf second; if instructions fall and cspf does not, retire the lever. No new temps are consumed anywhere and two sites allocate one fewer (AddSubShiftedReg, AddSubExtendedReg), so register pressure and region splits can only improve.
+
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator_integer_ctrl.inc
+@@ -30,6 +30,26 @@
+ 
+   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
+                      Register src, uint32_t imm) {
++    // ADD/SUB (immediate) with S=0: LEA computes src +/- imm straight into a
++    // fresh register and never writes EFLAGS, which is exactly what S=0
++    // promises. The flag-setting path below keeps the real add/sub because
++    // EmitStoreArmNZCV reads EFLAGS right after it.
++    if (!set_flags && imm != 0) {
++      // imm is the 12-bit field optionally shifted left by 12 (<= 0xfff000), so
++      // both scalings fit the int32 displacement; SUB is ADD of -imm.
++      int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
++      Register res = AllocTempReg();
++      if (!success()) return no_register;
++      if (is_64bit) {
++        as_.Leaq(res, {.base = src, .disp = disp});
++      } else {
++        // LEA forms the address in 64 bits and truncates into the 32-bit
++        // destination, which is the 32-bit sum modulo 2^32, and the 32-bit
++        // destination write zero-extends like an ARM64 W-register write.
++        as_.Leal(res, {.base = src, .disp = disp});
++      }
++      return res;
++    }
+     Register res = AllocTempReg();
+     if (is_64bit) {
+       as_.Movq(res, src);
+@@ -639,9 +659,13 @@
+ 
+   Register AddImm(Register base, int32_t offset) {
+     Register result = AllocTempReg();
+-    as_.Movq(result, base);
++    if (!success()) return no_register;
+     if (offset != 0) {
+-      as_.Addq(result, offset);
++      // Address arithmetic for pre/post-index writeback: one LEA instead of
++      // copy + add.
++      as_.Leaq(result, {.base = base, .disp = offset});
++    } else {
++      as_.Movq(result, base);
+     }
+     // SP + signed immediate stays inside the 47-bit guest address range, so a
+     // tag-free base stays tag-free.
+@@ -724,11 +748,19 @@
+     // Compute address: base + extend(offset_reg) << shift_amount
+     Register addr = AllocTempReg();
+     if (!success()) return no_register;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
++    // UXTX/SXTX (no extension) with shift 0..3 is a pure scaled index: one LEA
++    // replaces copy + shift + add. UXTW/SXTW still need the explicit 32->64
++    // extension, which LEA cannot express.
++    if (IsLeaIndexableOffset(extend_type, shift_amount)) {
++      as_.Leaq(addr,
++               {.base = base, .index = offset_reg, .scale = LeaScaleForShift(shift_amount)});
++    } else {
++      ApplyOffsetExtend(addr, offset_reg, extend_type);
++      if (shift_amount != 0) {
++        as_.Shlq(addr, static_cast<int8_t>(shift_amount));
++      }
++      as_.Addq(addr, base);
+     }
+-    as_.Addq(addr, base);
+     return Load(size, is_signed, is_64bit_target, addr, 0);
+   }
+ 
+@@ -737,11 +769,17 @@
+     // Compute address: base + extend(offset_reg) << shift_amount
+     Register addr = AllocTempReg();
+     if (!success()) return;
+-    ApplyOffsetExtend(addr, offset_reg, extend_type);
+-    if (shift_amount != 0) {
+-      as_.Shlq(addr, static_cast<int8_t>(shift_amount));
++    // See LoadReg: a no-extension offset with shift 0..3 is one LEA.
++    if (IsLeaIndexableOffset(extend_type, shift_amount)) {
++      as_.Leaq(addr,
++               {.base = base, .index = offset_reg, .scale = LeaScaleForShift(shift_amount)});
++    } else {
++      ApplyOffsetExtend(addr, offset_reg, extend_type);
++      if (shift_amount != 0) {
++        as_.Shlq(addr, static_cast<int8_t>(shift_amount));
++      }
++      as_.Addq(addr, base);
+     }
+-    as_.Addq(addr, base);
+     Store(size, addr, 0, data);
+   }
+ 
+@@ -936,9 +974,39 @@
+     return res;
+   }
+ 
++  // True when an ARM64 extend option leaves the offset register's 64-bit value
++  // untouched (UXTX = 0b011, SXTX = 0b111), so a shift of 0..3 can be folded
++  // into one LEA's SIB scale. UXTW/SXTW/UXTB/... need a real 32->64 extension
++  // instruction, and shift >= 4 has no LEA scale.
++  static bool IsLeaIndexableOffset(uint8_t extend_type, uint8_t shift_amount) {
++    return (extend_type == 0b011 || extend_type == 0b111) && shift_amount <= 3;
++  }
++
++  // LEA SIB scale for a shift of 0..3: kTimesOne..kTimesEight are 0..3 in the
++  // ScaleFactor enum, so the shift amount is the enum value.
++  static Assembler::ScaleFactor LeaScaleForShift(uint8_t shift_amount) {
++    return static_cast<Assembler::ScaleFactor>(shift_amount);
++  }
++
+   Register AddSubShiftedReg(bool is_sub, bool set_flags, bool is_64bit,
+                              Register src1, Register src2,
+                              Decoder::ShiftType shift_type, uint8_t shift_amount) {
++    // ADD (shifted register) with LSL #0..#3 is a scaled index, and LEA adds it
++    // to src1 with no temp and no flag write: shift + copy + copy + add (up to
++    // four instructions) become one. Only S=0 can take it (LEA has no flags for
++    // EmitStoreArmNZCV) and only ADD (LEA cannot subtract); SUB and the
++    // LSR/ASR/ROR/>=4 forms keep the shift + add path.
++    if (!set_flags && !is_sub && shift_type == Decoder::ShiftType::kLsl && shift_amount <= 3) {
++      Register res = AllocTempReg();
++      if (!success()) return no_register;
++      Assembler::ScaleFactor scale = LeaScaleForShift(shift_amount);
++      if (is_64bit) {
++        as_.Leaq(res, {.base = src1, .index = src2, .scale = scale});
++      } else {
++        as_.Leal(res, {.base = src1, .index = src2, .scale = scale});
++      }
++      return res;
++    }
+     Register op2 = AllocTempReg();
+     EmitShift(op2, src2, shift_type, shift_amount, is_64bit);
+     Register res = AllocTempReg();
+@@ -969,6 +1037,21 @@
+                               uint8_t extend_type, uint8_t shift_amount) {
+     if (shift_amount > 4) { Undefined(); return no_register; }
+ 
++    // ADD (extended register) with no extension (UXTX/SXTX) and shift 0..3 is
++    // the same scaled index as the shifted-register form: one LEA, no ext temp,
++    // no shift. The 32->64-extending options (UXTW/SXTW) need their own mov.
++    if (!set_flags && !is_sub && IsLeaIndexableOffset(extend_type, shift_amount)) {
++      Register res = AllocTempReg();
++      if (!success()) return no_register;
++      Assembler::ScaleFactor scale = LeaScaleForShift(shift_amount);
++      if (is_64bit) {
++        as_.Leaq(res, {.base = src1, .index = src2, .scale = scale});
++      } else {
++        as_.Leal(res, {.base = src1, .index = src2, .scale = scale});
++      }
++      return res;
++    }
++
+     // Apply extension to src2 into a temp register.
+     Register ext = AllocTempReg();
+     if (!success()) return no_register;
