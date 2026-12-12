@@ -1,0 +1,260 @@
+Reason: dispatch inline cache: per-exit-site direct-dispatch word (movabs rcx,&site; jmp [rcx]) behind the off-by-default BERBERIS_FLAGS=inline-cache-dispatch flag. The site mirrors the target's slot value (kEntryNotTranslated until linked), so unlinked exits behave exactly like the slot dispatch; SetTranslatedAndUnlock/SetWrappedAndUnlock patch registered sites when the target installs and invalidation/stop reset them. Expected 0.3-1.1 ms/frame on the 81 percent static-exit share (structural-levers.md section 5); gate before enable.
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -101,6 +101,15 @@
+   // default; the provably tag-free bases (SP-relative, literal loads) are
+   // elided unconditionally.
+   kLiteTbiElision,
++  // Per-exit-site direct-dispatch inline cache. When set, every static region
++  // exit references its own writable site word instead of the target's slot:
++  // a linked site holds the target's current host code and runs
++  // `movabs rcx,&site; jmp [rcx]`; an unlinked site holds kEntryNotTranslated
++  // and re-dispatches exactly like the slot path. The translation cache
++  // patches registered sites when the target installs and resets them when
++  // the target is invalidated, wrapped or stopped. Off by default: enabling
++  // is gated on the full test suite plus a frame-time A/B.
++  kInlineCacheDispatch,
+   // endregion
+   kNumConfigFlags
+ };
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -181,6 +181,8 @@
+       return "glibc-host-thread-id-handoff";
+     case kLiteTbiElision:
+       return "lite-tbi-elision";
++    case kInlineCacheDispatch:
++      return "inline-cache-dispatch";
+     // endregion
+     case kNumConfigFlags:
+       break;
+--- a/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -113,6 +113,14 @@
+     auto expected = kEntryNotTranslated;  // expect default value.
+     auto host_code_ptr = GetHostCodePtrWritable(pc);
+     if (host_code_ptr->compare_exchange_strong(expected, kEntryStop)) {
++      // region digitalis
++      // Mirror the stop into every inline-cache site that exits to pc, so a
++      // linked site stops like the slot path does. Sites for pc can only hold
++      // kEntryNotTranslated here (the CAS just succeeded, so the slot was not
++      // linked), but patch anyway for uniformity with invalidation.
++      std::lock_guard<std::mutex> lock(mutex_);
++      PatchInlineCacheSitesUnsafe(pc, kEntryStop);
++      // endregion
+       return true;
+     }
+     return expected == kEntryStop;
+@@ -120,6 +128,10 @@
+ 
+   void TestingClearStop(GuestAddr pc) {
+     GetHostCodePtrWritable(pc)->store(kEntryNotTranslated);  // set default value.
++    // region digitalis
++    std::lock_guard<std::mutex> lock(mutex_);
++    PatchInlineCacheSitesUnsafe(pc, kEntryNotTranslated);
++    // endregion
+   }
+ 
+   // Inserts NotTranslated entry for the given PC if not inserted already. Then transitions from
+@@ -173,6 +185,22 @@
+   // target.
+   void TriggerGearShift(GuestAddr target, size_t range);
+ 
++  // region digitalis
++  // Per-exit-site direct-dispatch inline cache (kInlineCacheDispatch).
++  //
++  // Returns the writable site word for the caller's `movabs rcx,&site; jmp [rcx]`
++  // dispatch to pc, and registers it for pc so that:
++  // - SetTranslatedAndUnlock / SetWrappedAndUnlock patch the word with the
++  //   target's current host code (linking the site), and
++  // - invalidation, wrap-invalidation and stop reset the word to
++  //   kEntryNotTranslated (stop: kEntryStop).
++  // Until the first patch the word mirrors pc's slot value (kEntryNotTranslated
++  // for an untranslated target), which re-dispatches through the generic slot
++  // path — identical behaviour to an exit without a site. Returns nullptr when
++  // the caller must keep the generic slot dispatch (allocation failed).
++  [[nodiscard]] uint64_t* GetOrCreateInlineCacheSite(GuestAddr pc);
++  // endregion
++
+   [[nodiscard]] const std::atomic<std::atomic<HostCodeAddr>*>* main_table_ptr() const {
+     return address_map_.main_table();
+   }
+@@ -197,6 +225,25 @@
+     return address_map_.GetPointer(pc);
+   }
+ 
++  // region digitalis
++  // Writable per-exit-site word cached from the target's host_code slot (see
++  // GetOrCreateInlineCacheSite). `value` is what the generated dispatch jumps
++  // through — `jmp qword [rcx]` reads 8 bytes, so the field is the full
++  // 64-bit jump target (host code addresses are < 4 GiB, so the slot's 32-bit
++  // value widens to the same address the slot path jumps to); `next` chains
++  // the sites registered for one target pc in inline_cache_lists_. All fields
++  // are protected by mutex_, except that `value` is also read without locks by
++  // the generated code itself: an 8-byte naturally aligned load, atomic on
++  // x86_64, like any slot read.
++  struct InlineCacheNode {
++    uint64_t value = kEntryNotTranslated;
++    InlineCacheNode* next = nullptr;
++  };
++
++  // Patches every site registered for pc with value. Requires mutex_ held.
++  void PatchInlineCacheSitesUnsafe(GuestAddr pc, HostCodeAddr value);
++  // endregion
++
+   // Add call record for an address, reuse if already here.
+   [[nodiscard]] GuestCodeEntry* AddUnsafe(GuestAddr pc,
+                                           std::atomic<HostCodeAddr>* host_code_ptr,
+@@ -225,6 +272,13 @@
+   // Wrapped entries do not update it, so if we only have wrapped the size
+   // should be 1 at least. This is practically only important for tests.
+   size_t max_guest_size_{1};
++
++  // region digitalis
++  // Inline-cache dispatch: chains of registered site words, keyed by their
++  // target guest pc. Never shrinks: sites whose source region was discarded
++  // keep their last value, which no generated code reads. Protected by mutex_.
++  ForeverMap<GuestAddr, InlineCacheNode*> inline_cache_lists_;
++  // endregion
+ };
+ 
+ }  // namespace berberis
+--- a/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
++++ b/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
+@@ -112,6 +112,11 @@
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+     guest_entries_.erase(pc);
++    // region digitalis
++    // A site linked to the abandoned code would keep dispatching to it;
++    // reset it to the generic path.
++    PatchInlineCacheSitesUnsafe(pc, kEntryNotTranslated);
++    // endregion
+     return;
+   }
+ 
+@@ -121,6 +126,10 @@
+ 
+   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
+   entry->host_code->store(code.code);
++  // region digitalis
++  // Link every inline-cache site that exits to pc (kInlineCacheDispatch).
++  PatchInlineCacheSitesUnsafe(pc, code.code);
++  // endregion
+ 
+   CHECK_GT(guest_size, 0);
+   entry->host_size = code.size;
+@@ -163,6 +172,9 @@
+     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
+     entry->host_code->store(kEntryNotTranslated);
+     guest_entries_.erase(pc);
++    // region digitalis
++    PatchInlineCacheSitesUnsafe(pc, kEntryNotTranslated);
++    // endregion
+     return;
+   }
+ 
+@@ -172,6 +184,9 @@
+ 
+   // ATTENTION: all transitions from kEntryWrapping are protected by mutex!
+   entry->host_code->store(code.code);
++  // region digitalis
++  PatchInlineCacheSitesUnsafe(pc, code.code);
++  // endregion
+ 
+   entry->host_size = code.size;
+   entry->kind =
+@@ -306,11 +321,22 @@
+     } else if (current == kEntryWrapping) {
+       // Wrapping entry range is known in advance, so we don't have it in translating_.
+       entry->host_code->store(kEntryInvalidating);
++      // region digitalis
++      // Unlink every inline-cache site that exits to this pc: it may hold the
++      // wrapped code being abandoned. SetWrappedAndUnlock re-links on success.
++      PatchInlineCacheSitesUnsafe(guest_pc, kEntryNotTranslated);
++      // endregion
+       invalidated_executable = true;
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+       guest_entries_.erase(curr);
++      // region digitalis
++      // Reset every inline-cache site that exits to this pc: its word may hold
++      // the now-stale code. Sites stay registered, so a re-install re-links
++      // them (see PatchInlineCacheSitesUnsafe in SetTranslatedAndUnlock).
++      PatchInlineCacheSitesUnsafe(guest_pc, kEntryNotTranslated);
++      // endregion
+       invalidated_executable = true;
+     }
+   }
+@@ -336,4 +362,42 @@
+   }
+ }
+ 
++// region digitalis
++void TranslationCache::PatchInlineCacheSitesUnsafe(GuestAddr pc, HostCodeAddr value) {
++  auto it = inline_cache_lists_.find(pc);
++  if (it == inline_cache_lists_.end()) {
++    return;
++  }
++  for (auto* node = it->second; node != nullptr; node = node->next) {
++    node->value = value;
++  }
++}
++
++uint64_t* TranslationCache::GetOrCreateInlineCacheSite(GuestAddr pc) {
++  // ATTENTION: site registration must observe the entry state consistently with
++  // the slot value it mirrors, so it runs under the same mutex as every entry
++  // state transition.
++  std::lock_guard<std::mutex> lock(mutex_);
++
++  auto* node = NewForever<InlineCacheNode>();
++  CHECK(node);
++
++  // Mirror the target's current slot value so the site behaves like the
++  // generic dispatch from its very first exit: a real code address links the
++  // site immediately, any special value (kEntryNotTranslated, kEntryTranslating,
++  // kEntryStop, ...) re-dispatches through the same handler the slot path
++  // would reach. PatchInlineCacheSitesUnsafe keeps the mirror up to date.
++  if (auto* entry = LookupGuestCodeEntryUnsafe(pc)) {
++    node->value = entry->host_code->load();
++  }
++
++  auto [it, inserted] = inline_cache_lists_.emplace(pc, node);
++  if (!inserted) {
++    node->next = it->second;
++    it->second = node;
++  }
++  return &node->value;
++}
++// endregion
++
+ }  // namespace berberis
+--- a/frameworks/libs/binary_translation/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -151,6 +151,25 @@
+   }
+ 
+   CHECK_EQ(pc & 0xffff'0000'0000'0000, 0);
++  // region digitalis
++  // Per-exit-site inline cache (kInlineCacheDispatch, off by default): jump
++  // through a per-site writable word instead of the target's slot. The word is
++  // created under the translation cache mutex mirroring the target's current
++  // slot value — kEntryNotTranslated until the target installs, which
++  // re-dispatches through berberis_entry_NotTranslated exactly like the
++  // site-less sequence below. The site holds the full 8-byte jump target
++  // (the slot's 32-bit address zero-extended, exactly what the slot path's
++  // `movl ecx,[rcx]; jmp rcx` computes), so `jmp qword [rcx]` reads it whole.
++  // SetTranslatedAndUnlock patches the word with the target's code and
++  // invalidation resets it (translation_cache.cc).
++  if (IsConfigFlagSet(kInlineCacheDispatch)) {
++    if (auto* site = TranslationCache::GetInstance()->GetOrCreateInlineCacheSite(pc)) {
++      as->Movq(as->rcx, reinterpret_cast<intptr_t>(site));
++      as->Jmpq({.base = as->rcx});
++      return;
++    }
++  }
++  // endregion
+   as->Movq(as->rcx,
+            reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc)));
+   as->Movl(as->rcx, {.base = as->rcx});
