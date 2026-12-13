@@ -75,7 +75,7 @@ mod ui;
 mod window_presets;
 mod windows;
 
-use std::{ffi::OsString, path::PathBuf, sync::{Arc, Mutex}};
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 
 use gpui::{
     App, AppContext as _, Application, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -219,6 +219,8 @@ struct Hub {
     fps_text: Option<SharedString>,
     /// The readout's sampler, while the setting is on.
     fps_task: Option<Task<()>>,
+    /// The frame-log reader, shared with the sampling task (`fps.rs`).
+    fps: fps::Shared,
     /// Whether the last frame drew the Hub's own title bar (`title_bar`), to log changes.
     title_bar: bool,
     _subscriptions: Vec<gpui::Subscription>,
@@ -305,10 +307,10 @@ impl Hub {
         }
     }
 
-    /// Samples the running game's presented rate while the setting shows it:
-    /// the swap counter (`fps`) is read every second on the background
+    /// Samples the running game's frame rate while the setting shows it: the
+    /// game's frame log (`fps`) is read every second on the background
     /// executor, and the readout hides whenever the rate is not there. The
-    /// game process is not touched; the counter is already written on its
+    /// game process is not touched; the lines are already written on its
     /// frame path.
     fn update_fps_sampling(&mut self, cx: &mut Context<Self>) {
         if !self.prefs.read(cx).store().show_fps() {
@@ -323,7 +325,7 @@ impl Hub {
             return;
         }
         eprintln!("hub: fps counter sampling");
-        let counter: fps::Shared = Arc::new(Mutex::new(fps::Counter::default()));
+        let counter = Arc::clone(&self.fps);
         self.fps_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 let counter = counter.clone();
@@ -714,6 +716,7 @@ fn main() {
                     }
                 })
                 .detach();
+                let fps_counter = fps::Counter::shared(prefix.log_dir());
                 let mut hub = Hub {
                     page,
                     focus: cx.focus_handle(),
@@ -736,6 +739,7 @@ fn main() {
                     prefs: prefs.clone(),
                     fps_text: None,
                     fps_task: None,
+                    fps: fps_counter.clone(),
                     title_bar: false,
                     _subscriptions: vec![
                         cx.subscribe_in(&monitor, window, |hub, _, e: &OpenApp, window, cx| {
