@@ -1,0 +1,171 @@
+Reason: the tiering decision is the last translator lever alive, and its low-heat half (share of first-lift regions that are never executed again, CAPY-10: tiering iff low-heat first-lifts >= 0.7 and F >= 200/min; F already measures 238-240/min) needs per-region heat, which no instrument we have produces - the profiler map never appeared and sampling cannot see a region enter. Reading the code: the per-entry invocation counter exists in GuestCodeEntry and the lite translator's own GenIncrementProfileCounter already increments it at every region entry, but translator_x86_64.cc installs it only in two-gear mode, and the game runs single-gear lite, where nothing reads that field: it then holds only the pre-translation interpretation count. So this flag turns the same codegen on in the single-gear configuration, with the gear-up threshold parked at 0x7fffffff (no gear-up path exists here, so the default callback is never reached), and dumps a cumulative histogram over the lite-translated entries through the lift census channel (0070), every fourth summary. Measurement only: it costs four instructions per region entry and it prices itself, which is why it is off by default and belongs to no shipped configuration. Buckets are cumulative (le4 = regions entered at most 4 times) with exec_le1/exec_le16 so concentration is readable without shipping a per-region list; n and exec come from the same pass so every share has its denominator in the same line.
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -128,6 +128,12 @@
+   // insn in hot loops); semantics identical either way. Off by default: gate
+   // + A/B before enabling.
+   kLiteMappedTrampoline,
++  // Heat census (measurement only): count region entries in the single-gear lite
++  // configuration, where nothing else reads the entry's invocation counter, and
++  // dump a histogram over the lite-translated entries with the lift census. It
++  // buys the tiering question its per-region heat at four instructions per
++  // region entry, so it prices itself; never on outside a measurement build.
++  kHeatCensus,
+   // endregion
+   kNumConfigFlags
+ };
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -189,6 +189,8 @@
+       return "lift-census";
+     case kLiteMappedTrampoline:
+       return "lite-mapped-trampoline";
++    case kHeatCensus:
++      return "heat-census";
+     // endregion
+     case kNumConfigFlags:
+       break;
+--- a/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc
++++ b/frameworks/libs/binary_translation/runtime/arm64/translator_x86_64.cc
+@@ -330,6 +330,14 @@
+     if (g_translation_mode == TranslationMode::kTwoGear) {
+       params.enable_self_profiling = true;
+       params.counter_location = &entry->invocation_counter;
++    } else if (IsConfigFlagSet(kHeatCensus)) {
++      // Heat census (kHeatCensus, measurement only): the same per-region entry
++      // counter the gear-up path uses, in the single-gear configuration where
++      // nothing reads it. The threshold is out of reach on purpose - no gear-up
++      // exists here - so the default callback stays installed and never runs.
++      params.enable_self_profiling = true;
++      params.counter_location = &entry->invocation_counter;
++      params.counter_threshold = 0x7fffffffu;
+     }
+     std::tie(success, host_code_piece, size, kind) = TryLiteTranslateAndInstallRegion(pc, params);
+ 
+--- a/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -168,6 +168,11 @@
+ 
+   [[nodiscard]] uint32_t GetInvocationCounter(GuestAddr pc) const;
+ 
++  // Heat census (measurement only, kHeatCensus): one histogram line over the
++  // entries the heat counter was installed on. Callers must hold mutex_ - the
++  // census summary calls it from inside the cache's own critical section.
++  void DumpHeatCensusLocked();
++
+   // Find guest entry pc by a host pc.
+   // WARNING: SUPER SLOW! Use it with caution.
+   GuestAddr SlowLookupGuestCodeEntryPCByHostPC(HostCode pc);
+--- a/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
++++ b/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
+@@ -71,6 +71,19 @@
+     return &census;
+   }
+ 
++  void Line(const char* fmt, ...) {
++    if (t0_ == 0) {
++      t0_ = Now();
++    }
++    char buf[160];
++    va_list args;
++    va_start(args, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, args);
++    va_end(args);
++    fprintf(stderr, "I/droiduin: census: t=%llu %s\n",
++            static_cast<unsigned long long>(Now() - t0_), buf);
++  }
++
+   // One branch per hook when off; the flag is parsed once at process start.
+   bool enabled() {
+     if (!checked_.load(std::memory_order_relaxed)) {
+@@ -126,18 +139,6 @@
+     return static_cast<unsigned long long>(now.tv_sec);
+   }
+ 
+-  void Line(const char* fmt, ...) {
+-    if (t0_ == 0) {
+-      t0_ = Now();
+-    }
+-    char buf[160];
+-    va_list args;
+-    va_start(args, fmt);
+-    vsnprintf(buf, sizeof(buf), fmt, args);
+-    va_end(args);
+-    fprintf(stderr, "I/droiduin: census: t=%llu %s\n",
+-            static_cast<unsigned long long>(Now() - t0_), buf);
+-  }
+ 
+   void Summary() {
+     if (lifts_ % kSummaryEvery != 0) {
+@@ -145,6 +146,11 @@
+     }
+     Line("summary lifts=%llu first=%llu relift=%llu gearup=%llu inval=%llu ctx_free=%llu/%llu",
+          lifts_, first_, relifts_, gearups_, inval_, ctx_free_, ctx_total_);
++    // The heat histogram is quadratic-ish in cost (one pass over every entry), so it runs every
++    // fourth summary: often enough to follow a scene, rare enough to stay out of the way.
++    if (lifts_ % (kSummaryEvery * 4) == 0) {
++      TranslationCache::GetInstance()->DumpHeatCensusLocked();
++    }
+   }
+ 
+   std::mutex mutex_;
+@@ -422,6 +428,59 @@
+   return entry->invocation_counter;
+ }
+ 
++// region digitalis
++// Heat census (kHeatCensus, measurement only). The tiering decision needs to know whether the
++// work concentrates in a small set of hot regions or spreads over the long tail of regions that
++// were translated once and entered once: the lite translator's per-entry counter answers exactly
++// that when the heat-census codegen installs it in single-gear mode. Buckets are cumulative
++// ("le4" = regions entered at most 4 times) and exec_le16 says how much of all execution
++// happened in those regions, so concentration is readable without shipping a per-region list.
++void TranslationCache::DumpHeatCensusLocked() {
++  if (!IsConfigFlagSet(kHeatCensus)) {
++    return;
++  }
++  unsigned long long n = 0, exec = 0;
++  unsigned long long le1 = 0, le4 = 0, le16 = 0, le64 = 0, le256 = 0, le1024 = 0, gt1024 = 0;
++  unsigned long long exec_le1 = 0, exec_le16 = 0;
++  for (auto& [pc, entry] : guest_entries_) {
++    if (entry.kind != GuestCodeEntry::Kind::kLiteTranslated) {
++      continue;
++    }
++    // Non-atomic on purpose: the guest threads bump this counter in generated code, a torn read
++    // only misplaces one region by one bucket in a measurement.
++    uint32_t c = entry.invocation_counter;
++    ++n;
++    exec += c;
++    if (c <= 1) {
++      ++le1;
++      exec_le1 += c;
++    }
++    if (c <= 4) {
++      ++le4;
++    }
++    if (c <= 16) {
++      ++le16;
++      exec_le16 += c;
++    }
++    if (c <= 64) {
++      ++le64;
++    }
++    if (c <= 256) {
++      ++le256;
++    }
++    if (c <= 1024) {
++      ++le1024;
++    } else {
++      ++gt1024;
++    }
++  }
++  auto* census = LiftCensus::Get();
++  census->Line("heat n=%llu le1=%llu le4=%llu le16=%llu le64=%llu le256=%llu le1024=%llu "
++               "gt1024=%llu exec=%llu exec_le1=%llu exec_le16=%llu",
++               n, le1, le4, le16, le64, le256, le1024, gt1024, exec, exec_le1, exec_le16);
++}
++// endregion
++
+ GuestCodeEntry* TranslationCache::LookupGuestCodeEntryUnsafe(GuestAddr pc) {
+   auto it = guest_entries_.find(pc);
+   if (it != std::end(guest_entries_)) {
