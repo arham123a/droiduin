@@ -1010,6 +1010,9 @@ impl Ctx {
             let presented = backend.present(id, &win.target.surface, damage)?;
             phases.present += t.elapsed();
             if presented {
+                // The one place every backend's present passes: count the frame here so the
+                // presented-rate counter (swapcount) does not depend on which backend drew it.
+                crate::swapcount::tick();
                 return Ok(true);
             }
         }
