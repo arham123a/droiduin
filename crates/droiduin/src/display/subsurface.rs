@@ -774,6 +774,10 @@ impl Subsurface {
             io.events.frame_pending = true;
         }
         s.commit();
+        // A buffer handed to the compositor: this is where a guest's frame is presented when the
+        // window is a subsurface of ours, so it is counted like the renderer's own present
+        // (see swapcount).
+        crate::swapcount::tick();
         io.events.busy[i] = true;
         bufs.front = Some(i);
         flush(&wl.conn);
