@@ -254,9 +254,12 @@ impl Render for AppearancePage {
                         Card::new().child(
                             Row::new("Show FPS")
                                 .description(
-                                    "Shows how many frames a second the running game presents, \
-                                     while a game runs and this window is open. The rate is the \
-                                     one the game's own presentation counter reports.",
+                                    "Shows how many frames a second the running game's frame \
+                                     log reports, while the game runs and this window is open. \
+                                     Needs Full logs for the game app (the Troubleshooting \
+                                     section on the Developer page, or the app's Advanced \
+                                     section): without them the log has no frame lines and \
+                                     nothing shows.",
                                 )
                                 .control(
                                     Switch::new("show-fps")

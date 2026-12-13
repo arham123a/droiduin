@@ -232,8 +232,9 @@ fn parse_tail(tail: &[u8]) -> Option<Read> {
     if span < WINDOW_MIN_NS {
         return Some((newest, None));
     }
-    // Frames over the span of their `req`s: n frames cover n-1 intervals.
-    Some((newest, Some((reqs.len() - 1) as f32 / span as f32)))
+    // Frames over the span of their `req`s: n frames cover n-1 intervals, and
+    // the span is nanoseconds.
+    Some((newest, Some((reqs.len() - 1) as f32 * 1e9 / span as f32)))
 }
 
 /// The `req=` value of one `NFrames: i=` frame line.
@@ -317,5 +318,39 @@ mod tests {
         // The first read of the next session still shows nothing.
         assert_eq!(c.observe(216_000_000, Some(60.0)), None);
         assert_eq!(c.observe(232_000_000, Some(60.0)), Some(60.0));
+    }
+
+    #[test]
+    fn counts_frames_over_the_req_span_of_a_tail() {
+        // 121 frames on a 60 Hz grid, one per line, newest last, after a cut
+        // first line (a mid-file tail start): the read is the newest req and
+        // ~119 intervals over ~1.98 s, i.e. ~60 fps. This is the test that
+        // catches a rate left in per-nanosecond units.
+        let mut tail = b"449 cb=85610737750134 d_ns=16121685 ft=85610737746381\n".to_vec();
+        for i in 0u64..=120 {
+            let req = i * 16_666_667;
+            tail.extend_from_slice(
+                format!(
+                    "I/NFrames: i={i} req={req} cb={} d_ns=16000000 ft={} h=7\n",
+                    req + 16_000_000,
+                    req + 16_000_000
+                )
+                .as_bytes(),
+            );
+        }
+        let (req, rate) = parse_tail(&tail).expect("frames in the tail");
+        assert_eq!(req, 120 * 16_666_667);
+        let rate = rate.expect("a full window");
+        assert!((rate - 60.0).abs() < 0.01, "got {rate}");
+    }
+
+    #[test]
+    fn hides_a_window_shorter_than_a_second() {
+        let tail = b"I/NFrames: i=0 req=1000000000 cb=1016000000 d_ns=16000000 ft=1016000000 h=7\n\
+                     I/NFrames: i=1 req=1100000000 cb=1116000000 d_ns=16000000 ft=1116000000 h=7\n\
+                     I/NFrames: i=2 req=1200000000 cb=1216000000 d_ns=16000000 ft=1216000000 h=7\n";
+        let (req, rate) = parse_tail(tail).expect("frames in the tail");
+        assert_eq!(req, 1_200_000_000);
+        assert_eq!(rate, None);
     }
 }
