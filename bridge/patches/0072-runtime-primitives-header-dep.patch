@@ -1,0 +1,12 @@
+Reason: build graph fix, no code change. berberis/runtime_primitives/translation_cache.h includes berberis/runtime_library/runtime_library.h (upstream does, unchanged by us), but libberberis_runtime_primitives_headers never declared libberberis_runtime_library_headers, so a clean build of any target that pulls the cache header fails: "berberis/runtime_library/runtime_library.h file not found" compiling libberberis_backend_arm64_to_x86_64's code_gen.cc. Incremental builds hid it because the object already existed. Declare the edge on the header target that owns the include, so every consumer gets it.
+--- a/frameworks/libs/binary_translation/runtime_primitives/Android.bp
++++ b/frameworks/libs/binary_translation/runtime_primitives/Android.bp
+@@ -28,6 +28,7 @@
+     header_libs: [
+         "libberberis_assembler_headers",
+         "libberberis_base_headers",
+         "libberberis_guest_state_headers",
++        "libberberis_runtime_library_headers",
+     ],
+     export_header_lib_headers: [
+         "libberberis_assembler_headers",
