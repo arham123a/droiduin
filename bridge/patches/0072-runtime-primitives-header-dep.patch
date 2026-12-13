@@ -1,8 +1,7 @@
-Reason: build graph fix, no code change. berberis/runtime_primitives/translation_cache.h includes berberis/runtime_library/runtime_library.h (upstream does, unchanged by us), but libberberis_runtime_primitives_headers never declared libberberis_runtime_library_headers, so a clean build of any target that pulls the cache header fails: "berberis/runtime_library/runtime_library.h file not found" compiling libberberis_backend_arm64_to_x86_64's code_gen.cc. Incremental builds hid it because the object already existed. Declare the edge on the header target that owns the include, so every consumer gets it.
+Reason: build graph fix, no code change. berberis/runtime_primitives/translation_cache.h includes berberis/runtime_library/runtime_library.h (upstream does, unchanged by us), but libberberis_runtime_primitives_headers never declared libberberis_runtime_library_headers, so a clean build of any target that pulls the cache header fails: "berberis/runtime_library/runtime_library.h file not found" compiling libberberis_backend_arm64_to_x86_64's code_gen.cc (which 0070 made include the cache header). Incremental builds hid it because the object already existed. r2 (CAPY-10 review): the v1 edge sat in header_libs only — a cc_library_headers' non-exported header_libs affects just the module's own compilation, and a headers module compiles nothing, so consumers still missed the path. Declared in export_header_lib_headers too, matching the module's own assembler/base/guest_state double-listing and the static lib's direct runtime_library_headers edge; the clean build is the definitive test either way.
 --- a/frameworks/libs/binary_translation/runtime_primitives/Android.bp
 +++ b/frameworks/libs/binary_translation/runtime_primitives/Android.bp
-@@ -28,6 +28,7 @@
-     header_libs: [
+@@ -29,11 +29,13 @@
          "libberberis_assembler_headers",
          "libberberis_base_headers",
          "libberberis_guest_state_headers",
@@ -10,3 +9,9 @@ Reason: build graph fix, no code change. berberis/runtime_primitives/translation
      ],
      export_header_lib_headers: [
          "libberberis_assembler_headers",
+         "libberberis_base_headers",
+         "libberberis_guest_state_headers",
++        "libberberis_runtime_library_headers",
+     ],
+ }
+ 
