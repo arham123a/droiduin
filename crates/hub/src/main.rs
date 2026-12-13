@@ -45,6 +45,7 @@ mod components;
 mod device;
 mod diagnostics;
 mod documents;
+mod fps;
 mod http;
 mod install_prompt;
 mod language;
@@ -75,12 +76,13 @@ mod ui;
 mod window_presets;
 mod windows;
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf, sync::{Arc, Mutex}};
 
 use gpui::{
     App, AppContext as _, Application, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyBinding, MouseButton, NavigationDirection, ParentElement as _, Pixels, Render,
-    Styled as _, Window, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    SharedString, Styled as _, Task, Window, WindowOptions, div, prelude::FluentBuilder as _, px,
+    size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Root, Theme, ThemeMode, h_flex,
@@ -211,6 +213,13 @@ struct Hub {
     diagnostics: Entity<DiagnosticsPage>,
     play_services: Entity<PlayServicesPage>,
     about: Entity<AboutPage>,
+    /// The settings store, for the FPS readout's switch.
+    prefs: Entity<Prefs>,
+    /// The running game's presented rate, shown while the setting is on and a
+    /// session presents (`fps.rs`), `None` otherwise.
+    fps_text: Option<SharedString>,
+    /// The readout's sampler, while the setting is on.
+    fps_task: Option<Task<()>>,
     /// Whether the last frame drew the Hub's own title bar (`title_bar`), to log changes.
     title_bar: bool,
     _subscriptions: Vec<gpui::Subscription>,
@@ -296,6 +305,51 @@ impl Hub {
             cx.notify();
         }
     }
+
+    /// Samples the running game's presented rate while the setting shows it:
+    /// the swap counter (`fps`) is read every second on the background
+    /// executor, and the readout hides whenever the rate is not there. The
+    /// game process is not touched; the counter is already written on its
+    /// frame path.
+    fn update_fps_sampling(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.read(cx).store().show_fps() {
+            if self.fps_task.take().is_some() {
+                eprintln!("hub: fps counter paused");
+            }
+            self.fps_text = None;
+            cx.notify();
+            return;
+        }
+        if self.fps_task.is_some() {
+            return;
+        }
+        eprintln!("hub: fps counter sampling");
+        let counter: fps::Shared = Arc::new(Mutex::new(fps::Counter::default()));
+        self.fps_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let counter = counter.clone();
+                let text = cx
+                    .background_spawn(async move {
+                        counter
+                            .lock()
+                            .unwrap()
+                            .poll()
+                            .map(|rate| format!("{rate:.0} fps"))
+                    })
+                    .await;
+                if this
+                    .update(cx, |hub, cx| {
+                        hub.fps_text = text;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(fps::INTERVAL).await;
+            }
+        }));
+    }
 }
 
 impl Render for Hub {
@@ -360,6 +414,12 @@ impl Render for Hub {
             true => brand::logo(Logo::Mascot, size(px(16.), px(16.)), window, cx),
             false => brand::logo(Logo::Horizontal, size(px(139.), px(20.)), window, cx),
         };
+        // The readout shows on every page while it has something to show: the
+        // rate is there only while a session presents.
+        let fps_text = self
+            .fps_text
+            .clone()
+            .filter(|_| self.prefs.read(cx).store().show_fps());
         let content = match self.page {
             Page::Apps => self.apps.clone().into_any_element(),
             Page::Monitor => self.monitor.clone().into_any_element(),
@@ -411,7 +471,30 @@ impl Render for Hub {
                             .header(div().p_2().child(logo))
                             .child(menu),
                     )
-                    .child(div().flex_1().h_full().overflow_hidden().child(content)),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .children(fps_text.map(|text| {
+                                h_flex()
+                                    .justify_end()
+                                    .px_2()
+                                    .py_1()
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .text_xs()
+                                    .child(text)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(content),
+                            ),
+                    ),
             )
     }
 }
@@ -632,7 +715,7 @@ fn main() {
                     }
                 })
                 .detach();
-                Hub {
+                let mut hub = Hub {
                     page,
                     focus: cx.focus_handle(),
                     apps: apps.clone(),
@@ -651,6 +734,9 @@ fn main() {
                     diagnostics: diagnostics.clone(),
                     play_services: cx.new(|cx| PlayServicesPage::new(window, cx)),
                     about: cx.new(|_| AboutPage::new(&prefix)),
+                    prefs: prefs.clone(),
+                    fps_text: None,
+                    fps_task: None,
                     title_bar: false,
                     _subscriptions: vec![
                         cx.subscribe_in(&monitor, window, |hub, _, e: &OpenApp, window, cx| {
@@ -721,7 +807,11 @@ fn main() {
                         // The sidebar offers Google Play services while microG is installed.
                         cx.observe(&components, |_, _, cx| cx.notify()),
                     ],
-                }
+                };
+                hub.update_fps_sampling(cx);
+                cx.observe(&prefs, |hub, _, cx| hub.update_fps_sampling(cx))
+                    .detach();
+                hub
             });
             let focus = hub.read(cx).focus.clone();
             window.focus(&focus, cx);

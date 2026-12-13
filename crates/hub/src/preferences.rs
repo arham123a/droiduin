@@ -230,25 +230,46 @@ impl Render for AppearancePage {
                     ),
             )
             .child(
-                ui::section("Droiduin Hub", "How this window looks.", cx).child(
-                    Card::new().child(
-                        Row::new("Use accent color")
-                            .description(
-                                "This window takes the accent color above: its controls, \
-                                 and a tint of it everywhere else. Off: black and gray.",
-                            )
-                            .control(
-                                Switch::new("hub-accent")
-                                    .accessibility_label("Use accent color")
-                                    .checked(crate::theme::uses_accent(store))
-                                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                        let on = *on;
-                                        eprintln!("hub: use accent color = {on}");
-                                        this.edit(cx, |s| crate::theme::set_uses_accent(s, on));
-                                    })),
-                            ),
+                ui::section("Droiduin Hub", "How this window looks.", cx)
+                    .child(
+                        Card::new().child(
+                            Row::new("Use accent color")
+                                .description(
+                                    "This window takes the accent color above: its controls, \
+                                     and a tint of it everywhere else. Off: black and gray.",
+                                )
+                                .control(
+                                    Switch::new("hub-accent")
+                                        .accessibility_label("Use accent color")
+                                        .checked(crate::theme::uses_accent(store))
+                                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                            let on = *on;
+                                            eprintln!("hub: use accent color = {on}");
+                                            this.edit(cx, |s| crate::theme::set_uses_accent(s, on));
+                                        })),
+                                ),
+                        ),
+                    )
+                    .child(
+                        Card::new().child(
+                            Row::new("Show FPS")
+                                .description(
+                                    "Shows how many frames a second the running game presents, \
+                                     while a game runs and this window is open. The rate is the \
+                                     one the game's own presentation counter reports.",
+                                )
+                                .control(
+                                    Switch::new("show-fps")
+                                        .accessibility_label("Show FPS")
+                                        .checked(store.show_fps())
+                                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                            let on = *on;
+                                            eprintln!("hub: show fps = {on}");
+                                            this.edit(cx, |s| s.set_show_fps(on));
+                                        })),
+                                ),
+                        ),
                     ),
-                ),
             )
     }
 }
