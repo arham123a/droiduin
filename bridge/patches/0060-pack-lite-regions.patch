@@ -1,0 +1,100 @@
+Reason: code-pool layout experiment: pack lite regions back-to-back (BERBERIS_FLAGS=pack-lite-regions, off by default). The unconditional 64-byte region alignment starts every region on a fresh cache line, which makes the entry of a pool-adjacent successor a guaranteed cold L1I fetch; icache-price measured 80.29% of L1I misses in memfd:exec (2.1-3.5 ms of a 15.74 ms frame). Translation order is first-execution order (hotness threshold 0), so most successor entries are pool-adjacent and the entry line is shared with the predecessor's exit code at 16-byte alignment. Lite installs pass 16; heavy keeps 64 (upstream TODO b/200327919). Gate + A/B before enabling.
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -110,6 +110,11 @@
+   // the target is invalidated, wrapped or stopped. Off by default: enabling
+   // is gated on the full test suite plus a frame-time A/B.
+   kInlineCacheDispatch,
++  // Pack lite regions back-to-back in the code pool: lite-region installs align to 16 bytes
++  // instead of the unconditional 64, so the entry of a pool-adjacent successor shares the
++  // predecessor's exit line instead of starting a guaranteed cold fetch. See the 0060 design
++  // note; off by default, gate + A/B before enabling.
++  kPackLiteRegions,
+   // endregion
+   kNumConfigFlags
+ };
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -183,6 +183,8 @@
+       return "lite-tbi-elision";
+     case kInlineCacheDispatch:
+       return "inline-cache-dispatch";
++    case kPackLiteRegions:
++      return "pack-lite-regions";
+     // endregion
+     case kNumConfigFlags:
+       break;
+--- a/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -60,7 +60,9 @@
+   CodePool(CodePool&&) = delete;
+   CodePool& operator=(CodePool&&) = delete;
+ 
+-  [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
++  // alignment: the region-start alignment. 64 (default) is today's behaviour;
++  // the 0060 pack-lite-regions experiment passes 16 for lite installs.
++  [[nodiscard]] HostCodeAddr Add(MachineCode* code, size_t alignment = 64) {
+     std::lock_guard<std::mutex> lock(mutex_);
+ 
+     // region digitalis
+@@ -92,7 +94,15 @@
+     // 16-bytes alignment for branch targets recommended by Intel.
+     // TODO(b/200327919): Try only doing this for heavy-optimized code to avoid extra gaps between
+     // lite-translated regions.
+-    current_address_ = AlignUp(current_address_, 64);
++    // region digitalis
++    // The alignment is a parameter (default 64 = today's behaviour). A lite install that opts
++    // into kPackLiteRegions passes 16: a lite region is 1-7 cache lines long, so the 64-byte
++    // alignment starts every region on a fresh line and makes the entry of a pool-adjacent
++    // successor a guaranteed cold L1I fetch; at 16 the entry shares the predecessor's exit line
++    // and hardware prefetch covers the next line while the predecessor runs. This is the 0060
++    // code-pool layout experiment (default off).
++    current_address_ = AlignUp(current_address_, alignment);
++    // endregion
+ 
+     // Note that pointer arithmetic on nullptr is undefined behavior.
+     CHECK_NE(current_address_, nullptr);
+--- a/frameworks/libs/binary_translation/runtime/arm64/translator.cc
++++ b/frameworks/libs/binary_translation/runtime/arm64/translator.cc
+@@ -19,9 +19,15 @@
+ 
+ #include <cstdint>
+ #include <cstdlib>
++// region digitalis
++#include <cstring>  // strcmp: 0060 packs lite regions unless the tier is "heavy"
++// endregion
+ #include <tuple>
+ 
+ #include "berberis/assembler/machine_code.h"
++// region digitalis
++#include "berberis/base/config_globals.h"  // kPackLiteRegions
++// endregion
+ #include "berberis/guest_os_primitives/guest_map_shadow.h"
+ #include "berberis/interpreter/arm64/interpreter.h"
+ #include "berberis/runtime_primitives/code_pool.h"
+@@ -50,7 +56,24 @@
+                                 GuestAddr pc,
+                                 size_t size,
+                                 const char* prefix) {
+-  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code);
++  // region digitalis
++  // 0060 code-pool layout experiment (BERBERIS_FLAGS=pack-lite-regions, off by
++  // default): pack lite regions back-to-back with 16-byte region alignment
++  // instead of the unconditional 64. The 64-byte alignment starts every region
++  // on a fresh cache line, which turns the entry of a pool-adjacent successor
++  // into a guaranteed cold L1I fetch — icache-price measured 80.29% of L1I
++  // misses in memfd:exec, and translation order is first-execution order (the
++  // hotness threshold is 0), so most successor entries are pool-adjacent. At
++  // 16 the entry shares the predecessor's exit line and hardware prefetch
++  // covers the next line while the predecessor runs. Heavy installs keep 64:
++  // they are large and rare here, and that is the regime the original
++  // alignment was tuned for (upstream TODO b/200327919).
++  size_t alignment = 64;
++  if (IsConfigFlagSet(kPackLiteRegions) && strcmp(prefix, "heavy") != 0) {
++    alignment = 16;
++  }
++  // endregion
++  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code, alignment);
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   return {host_code, machine_code->install_size()};
+ }
