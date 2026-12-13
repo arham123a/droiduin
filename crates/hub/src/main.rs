@@ -335,7 +335,7 @@ impl Hub {
                             .lock()
                             .unwrap()
                             .poll()
-                            .map(|rate| format!("{rate:.0} fps"))
+                            .map(|rate| SharedString::from(format!("{rate:.0} fps")))
                     })
                     .await;
                 if this
@@ -716,7 +716,7 @@ fn main() {
                     }
                 })
                 .detach();
-                let fps_counter = fps::Counter::shared(prefix.log_dir());
+                let fps_counter = fps::shared(prefix.log_dir());
                 let mut hub = Hub {
                     page,
                     focus: cx.focus_handle(),
