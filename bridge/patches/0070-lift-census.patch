@@ -1,0 +1,385 @@
+Reason: lift census for the next-lever decision (BERBERIS_FLAGS=lift-census, off by default, measurement only, zero behavior change). The hotfunc attribution names RemoveLocalGuestContextAccesses at 25.26% of libberberis cycles with the translator running all session, but sampling cannot say whether lifts are first-time translations or re-lifts after invalidation, nor how many lifted regions carry no guest-context access at all — and those numbers decide the eviction, tiering and RemoveLocal-skip levers (CAPY-10 pre-registered: eviction iff rho>=0.30 and R>=200/min; tiering iff low-heat first-lifts>=0.7 and F>=200/min; RemoveLocal-skip iff f>=0.5, rider zone 0.2-0.5; stop iff L<100/min and rho<=0.2 with a quiet-repeat main-thread confirmation). Logs one line per lift (pc, cause=translate|gearup, first/re-lift), one per install (kind, wraps included), per invalidation call, one ctx line per region at the RemoveLocal scan, and a periodic summary carrying the context-free fraction; t= is CLOCK_MONOTONIC seconds, so rho = relift/(first+relift) over translate-cause lifts, R = churn relifts/min, L = all lifts/min and F = first-lifts/min are computable by bucketing. Hooks sit only on lift and invalidation paths, never on cache hits; lines use the I/droiduin prefix so the standard log filter keeps them. r2: wrap installs and wrap abandonment hooked (the wrap kinds were unreachable), the ctx line added, definitions pinned to CAPY-10's thresholds.
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -115,6 +115,12 @@
+   // predecessor's exit line instead of starting a guaranteed cold fetch. See the 0060 design
+   // note; off by default, gate + A/B before enabling.
+   kPackLiteRegions,
++  // Lift census (measurement only): at every region lift log (pc, cause,
++  // first/re-lift) and at every install the region kind, plus invalidation
++  // counts and the fraction of lifted regions carrying no guest-context
++  // access at all. Zero behavior change: the hooks sit only on lift and
++  // invalidation paths, never on cache hits.
++  kLiftCensus,
+   // endregion
+   kNumConfigFlags
+ };
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -185,6 +185,8 @@
+       return "inline-cache-dispatch";
+     case kPackLiteRegions:
+       return "pack-lite-regions";
++    case kLiftCensus:
++      return "lift-census";
+     // endregion
+     case kNumConfigFlags:
+       break;
+--- a/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/frameworks/libs/binary_translation/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -201,6 +201,13 @@
+   [[nodiscard]] uint64_t* GetOrCreateInlineCacheSite(GuestAddr pc);
+   // endregion
+ 
++  // region digitalis
++  // Lift census (kLiftCensus, measurement only): counts whether the region
++  // now being generated reaches the local guest-context pass without any
++  // guest-context access at all. No-op unless the flag is set.
++  void CensusRegionContextFree(bool ctx_free);
++  // endregion
++
+   [[nodiscard]] const std::atomic<std::atomic<HostCodeAddr>*>* main_table_ptr() const {
+     return address_map_.main_table();
+   }
+--- a/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
++++ b/frameworks/libs/binary_translation/runtime_primitives/translation_cache.cc
+@@ -18,11 +18,18 @@
+ 
+ #include <atomic>
+ #include <bit>
++#include <cstdarg>
++#include <cstdio>
+ #include <map>
+ #include <mutex>  // std::lock_guard, std::mutex
++#include <time.h>
++#include <unordered_set>
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/config.h"
++// region digitalis
++#include "berberis/base/config_globals.h"  // IsConfigFlagSet, kLiftCensus
++// endregion
+ #include "berberis/base/forever_alloc.h"
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/runtime_library/runtime_library.h"
+@@ -30,6 +37,151 @@
+ 
+ namespace berberis {
+ 
++// region digitalis
++// Lift census (kLiftCensus, measurement only). Logs one line per region lift
++// (pc, cause, first/re-lift), one per install (kind), one per invalidation
++// call that erased or wrap-invalidated entries, one per region at the
++// context-free scan (`ctx free=0|1`), and a periodic summary; the region
++// context-free fraction counts at the local guest-context pass. Everything
++// sits behind kLiftCensus: the hooks are only on lift and invalidation paths,
++// never on cache hits, and with the flag off each hook is one untaken branch.
++//
++// Lines go to stderr as "I/droiduin: census: ..." — the standard log filter
++// keeps I/droiduin lines, so the census needs no Full logs. t= is
++// CLOCK_MONOTONIC seconds since the first census event, so tooling computes
++// the per-minute lift rate and rho = relift/(first+relift) over
++// translate-cause lifts by bucketing t. Gear-ups are their own cause and
++// counter: they are the designed lite-to-heavy tier, not invalidation churn,
++// and rho's denominator excludes them. `first` means this pc's first lift in
++// this census — a re-lift is a pc whose earlier lift was invalidated,
++// abandoned, or gear-up-counted.
++//
++// Logging runs on the census's own mutex, taken inside the cache's critical
++// sections (one-directional, no deadlock). The census adds stderr I/O per
++// lift while enabled: it is a measurement build, and the counts it exists
++// for are unaffected.
++class LiftCensus {
++ public:
++  static constexpr const char* kCauseTranslate = "translate";
++  static constexpr const char* kCauseGearUp = "gearup";
++  static constexpr unsigned long long kSummaryEvery = 500;
++
++  static LiftCensus* Get() {
++    static LiftCensus census;
++    return &census;
++  }
++
++  // One branch per hook when off; the flag is parsed once at process start.
++  bool enabled() {
++    if (!checked_.load(std::memory_order_relaxed)) {
++      enabled_.store(IsConfigFlagSet(kLiftCensus), std::memory_order_relaxed);
++      checked_.store(true, std::memory_order_relaxed);
++    }
++    return enabled_.load(std::memory_order_relaxed);
++  }
++
++  void Lift(GuestAddr pc, const char* cause) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    bool first = seen_.insert(pc).second;
++    ++lifts_;
++    if (cause == kCauseGearUp) {
++      ++gearups_;
++    } else if (first) {
++      ++first_;
++    } else {
++      ++relifts_;
++    }
++    Line("lift pc=%llx cause=%s first=%d", static_cast<unsigned long long>(pc),
++         cause, first ? 1 : 0);
++    Summary();
++  }
++
++  void Done(GuestAddr pc, const char* kind) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    Line("done pc=%llx kind=%s", static_cast<unsigned long long>(pc), kind);
++  }
++
++  void Inval(GuestAddr start, GuestAddr end, size_t n) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    inval_ += n;
++    Line("inval start=%llx end=%llx n=%zu", static_cast<unsigned long long>(start),
++         static_cast<unsigned long long>(end), n);
++  }
++
++  void RegionContextFree(bool ctx_free) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    ++ctx_total_;
++    if (ctx_free) {
++      ++ctx_free_;
++    }
++    Line("ctx free=%d", ctx_free ? 1 : 0);
++  }
++
++ private:
++  LiftCensus() = default;
++
++  static unsigned long long Now() {
++    timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return static_cast<unsigned long long>(now.tv_sec);
++  }
++
++  void Line(const char* fmt, ...) {
++    if (t0_ == 0) {
++      t0_ = Now();
++    }
++    char buf[160];
++    va_list args;
++    va_start(args, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, args);
++    va_end(args);
++    fprintf(stderr, "I/droiduin: census: t=%llu %s\n",
++            static_cast<unsigned long long>(Now() - t0_), buf);
++  }
++
++  void Summary() {
++    if (lifts_ % kSummaryEvery != 0) {
++      return;
++    }
++    Line("summary lifts=%llu first=%llu relift=%llu gearup=%llu inval=%llu ctx_free=%llu/%llu",
++         lifts_, first_, relifts_, gearups_, inval_, ctx_free_, ctx_total_);
++  }
++
++  std::mutex mutex_;
++  std::atomic<bool> checked_{false};
++  std::atomic<bool> enabled_{false};
++  unsigned long long t0_ = 0;
++  unsigned long long lifts_ = 0;
++  unsigned long long first_ = 0;
++  unsigned long long relifts_ = 0;
++  unsigned long long gearups_ = 0;
++  unsigned long long inval_ = 0;
++  unsigned long long ctx_free_ = 0;
++  unsigned long long ctx_total_ = 0;
++  std::unordered_set<GuestAddr> seen_;
++};
++
++// The census "done" line's kind names, for the tooling.
++const char* CensusKindName(GuestCodeEntry::Kind kind) {
++  switch (kind) {
++    case GuestCodeEntry::Kind::kInterpreted:
++      return "interpreted";
++    case GuestCodeEntry::Kind::kLiteTranslated:
++      return "lite";
++    case GuestCodeEntry::Kind::kHeavyOptimized:
++      return "heavy";
++    case GuestCodeEntry::Kind::kGuestWrapped:
++      return "wrap-guest";
++    case GuestCodeEntry::Kind::kHostWrapped:
++      return "wrap-host";
++    case GuestCodeEntry::Kind::kUnderProcessing:
++    case GuestCodeEntry::Kind::kSpecialHandler:
++      break;
++  }
++  return "other";
++}
++// endregion
++
+ TranslationCache* TranslationCache::GetInstance() {
+   static auto* g_translation_cache = NewForever<TranslationCache>();
+   return g_translation_cache;
+@@ -63,6 +215,12 @@
+   }
+ 
+   LockForTranslationUnsafe(entry);
++  // region digitalis
++  auto* census = LiftCensus::Get();
++  if (census->enabled()) {
++    census->Lift(pc, LiftCensus::kCauseTranslate);
++  }
++  // endregion
+   return entry;
+ }
+ 
+@@ -82,6 +240,12 @@
+   }
+ 
+   LockForTranslationUnsafe(entry);
++  // region digitalis
++  auto* census = LiftCensus::Get();
++  if (census->enabled()) {
++    census->Lift(pc, LiftCensus::kCauseGearUp);
++  }
++  // endregion
+   return entry;
+ }
+ 
+@@ -117,6 +281,12 @@
+     // reset it to the generic path.
+     PatchInlineCacheSitesUnsafe(pc, kEntryNotTranslated);
+     // endregion
++    // region digitalis
++    auto* census = LiftCensus::Get();
++    if (census->enabled()) {
++      census->Done(pc, "abandoned");
++    }
++    // endregion
+     return;
+   }
+ 
+@@ -138,6 +308,12 @@
+ 
+   size_t num_erased = translating_.erase(entry);
+   CHECK_EQ(num_erased, 1);
++  // region digitalis
++  auto* census = LiftCensus::Get();
++  if (census->enabled()) {
++    census->Done(pc, CensusKindName(kind));
++  }
++  // endregion
+ 
+   if (max_guest_size_ < guest_size) {
+     max_guest_size_ = guest_size;
+@@ -175,6 +351,12 @@
+     // region digitalis
+     PatchInlineCacheSitesUnsafe(pc, kEntryNotTranslated);
+     // endregion
++    // region digitalis
++    auto* census = LiftCensus::Get();
++    if (census->enabled()) {
++      census->Done(pc, "abandoned");
++    }
++    // endregion
+     return;
+   }
+ 
+@@ -193,6 +375,12 @@
+       is_host_func ? GuestCodeEntry::Kind::kHostWrapped : GuestCodeEntry::Kind::kGuestWrapped;
+   // entry->guest_size remains from 'wrapping'.
+   CHECK_EQ(entry->guest_size, 1);
++  // region digitalis
++  auto* census = LiftCensus::Get();
++  if (census->enabled()) {
++    census->Done(pc, CensusKindName(entry->kind));
++  }
++  // endregion
+ }
+ 
+ bool TranslationCache::IsHostFunctionWrapped(GuestAddr pc) const {
+@@ -300,6 +488,9 @@
+   // flush the guest code cache; a range with no such entry (e.g. freshly-written
+   // code not yet translated) lets the caller skip that very expensive step.
+   bool invalidated_executable = false;
++  // region digitalis
++  size_t census_invalidated = 0;
++  // endregion
+ 
+   while (first != guest_entries_.end()) {
+     auto curr = first++;
+@@ -328,6 +519,9 @@
+       // endregion
+       invalidated_executable = true;
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
++      // region digitalis
++      ++census_invalidated;
++      // endregion
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
+       guest_entries_.erase(curr);
+@@ -338,11 +532,30 @@
+       PatchInlineCacheSitesUnsafe(guest_pc, kEntryNotTranslated);
+       // endregion
+       invalidated_executable = true;
++      // region digitalis
++      ++census_invalidated;
++      // endregion
+     }
+   }
++  // region digitalis
++  auto* census = LiftCensus::Get();
++  if (census->enabled() && census_invalidated != 0) {
++    census->Inval(start, end, census_invalidated);
++  }
++  // endregion
+   return invalidated_executable;
+ }
+ 
++// region digitalis
++void TranslationCache::CensusRegionContextFree(bool ctx_free) {
++  auto* census = LiftCensus::Get();
++  if (!census->enabled()) {
++    return;
++  }
++  census->RegionContextFree(ctx_free);
++}
++// endregion
++
+ void TranslationCache::TriggerGearShift(GuestAddr target, size_t range) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   GuestAddr start = (target > range) ? target - range : kNullGuestAddr;
+--- a/frameworks/libs/binary_translation/cpu_emulation/backend/x86_64/code_gen.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/backend/x86_64/code_gen.cc
+@@ -42,6 +42,7 @@
+ #include "berberis/base/tracing.h"
+ // region digitalis
+ #include "berberis/runtime_primitives/platform.h"
++#include "berberis/runtime_primitives/translation_cache.h"
+ // endregion
+ 
+ namespace berberis::x86_64 {
+@@ -85,6 +86,29 @@
+   RenameVRegs(machine_ir);
+ 
+   if (!IsConfigFlagSet(kDisableHeavyOptimizations)) {
++    // region digitalis
++    // Lift census (kLiftCensus): does this region reach the local
++    // guest-context pass without any guest-context access at all? The pass
++    // would have nothing to remove there; the fraction sizes a skip-the-pass
++    // lever. Same predicates the pass itself uses, same validity window
++    // (before insn folding).
++    if (IsConfigFlagSet(kLiftCensus)) {
++      bool ctx_free = true;
++      for (auto* bb : machine_ir->bb_list()) {
++        for (auto insn_it = bb->insn_list().begin(); insn_it != bb->insn_list().end();
++             ++insn_it) {
++          if (machine_ir->IsCPUStateGet(*insn_it) || machine_ir->IsCPUStatePut(*insn_it)) {
++            ctx_free = false;
++            break;
++          }
++        }
++        if (!ctx_free) {
++          break;
++        }
++      }
++      TranslationCache::GetInstance()->CensusRegionContextFree(ctx_free);
++    }
++    // endregion
+     RemoveLocalGuestContextAccesses(machine_ir);
+     RemoveRedundantPut(machine_ir);
+     FoldInsns(machine_ir);

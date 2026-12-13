@@ -1,0 +1,158 @@
+Reason: the estimate-vector trampoline saves only the caller-saved pool registers that currently hold a guest register mapping (BERBERIS_FLAGS=lite-mapped-trampoline, off by default). The hotfunc attribution puts LiteTranslatorEstimateVector at 13.84% of libberberis L1I misses and 5.33% of its cycles: hot generated loops call the helper once per estimate insn, and the trampoline around every such call pushed and popped all eight caller-saved registers unconditionally — 128 executed bytes per estimate insn regardless of how many of those registers hold a mapping. The lite translator keeps the guest register mapping in host registers (allocator.h pool: rbx, rcx, rsi, rdi, r8-r15, rdx); the callee-saved half is preserved by the helper itself, and an unmapped caller-saved register holds nothing the region needs (its mapping reloads lazily, exactly as a mapping dropped under pressure does). Temps are recycled after every instruction, so none is live at the trampoline. Semantics are identical either way; the lever is executed bytes in the hottest loops. The mapped set cannot change between the pushes and the pops (it is translator state, not machine state), so the pops re-derive it in reverse; the push count is kept even so the stack alignment at the call is exactly what the unconditional trampoline produced. Off by default: gate + A/B before enabling.
+--- a/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
++++ b/frameworks/libs/binary_translation/base/include/berberis/base/config_globals.h
+@@ -121,6 +121,13 @@
+   // access at all. Zero behavior change: the hooks sit only on lift and
+   // invalidation paths, never on cache hits.
+   kLiftCensus,
++  // The lite translator's helper-call trampolines save only the caller-saved
++  // pool registers that currently hold a guest register mapping, instead of
++  // all eight caller-saved registers unconditionally. Pure code-size lever on
++  // the helper-call path (the estimate-vector trampoline runs per estimate
++  // insn in hot loops); semantics identical either way. Off by default: gate
++  // + A/B before enabling.
++  kLiteMappedTrampoline,
+   // endregion
+   kNumConfigFlags
+ };
+--- a/frameworks/libs/binary_translation/base/config_globals.cc
++++ b/frameworks/libs/binary_translation/base/config_globals.cc
+@@ -187,6 +187,8 @@
+       return "pack-lite-regions";
+     case kLiftCensus:
+       return "lift-census";
++    case kLiteMappedTrampoline:
++      return "lite-mapped-trampoline";
+     // endregion
+     case kNumConfigFlags:
+       break;
+--- a/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
++++ b/frameworks/libs/binary_translation/cpu_emulation/lite_translator/arm64_to_x86_64/lite_translator.cc
+@@ -27,6 +27,9 @@
+ 
+ #include "berberis/base/checks.h"
+ #include "berberis/base/macros.h"
++// region digitalis
++#include "berberis/base/config_globals.h"  // IsConfigFlagSet, kLiteMappedTrampoline
++// endregion
+ #include "berberis/code_gen_lib/code_gen_lib.h"
+ #include "berberis/guest_state/guest_state.h"
+ 
+@@ -566,33 +569,96 @@
+   // The guest register mapping lives in host registers, and the allocatable pool
+   // (allocator.h) is rbx, rcx, rsi, rdi, r8-r15, rdx. A host call may clobber
+   // the caller-saved half of that — rcx, rsi, rdi, r8, r9, r10, r11, rdx — so
+-  // every one is saved and restored around the call. rbx and r12-r15 are
+-  // callee-saved and the helper preserves them by itself; rax (guest PC) and rbp
+-  // (ThreadState*) are not in the pool and exactly one of them is the calling
+-  // convention's own use. Skipping this is silent corruption: the guest ends up
+-  // loading through a pointer the helper left behind.
+-  as_.Push(Assembler::rdx);
+-  as_.Push(Assembler::rcx);
+-  as_.Push(Assembler::rsi);
+-  as_.Push(Assembler::rdi);
+-  as_.Push(Assembler::r8);
+-  as_.Push(Assembler::r9);
+-  as_.Push(Assembler::r10);
+-  as_.Push(Assembler::r11);
++  // with kLiteMappedTrampoline off every one is saved and restored around the
++  // call. rbx and r12-r15 are callee-saved and the helper preserves them by
++  // itself; rax (guest PC) and rbp (ThreadState*) are not in the pool and
++  // exactly one of them is the calling convention's own use. Skipping this is
++  // silent corruption: the guest ends up loading through a pointer the helper
++  // left behind.
++  //
++  // region digitalis
++  // With kLiteMappedTrampoline on, only the caller-saved registers that
++  // currently hold a guest register mapping are saved: the map is the state
++  // that must survive the call, an unmapped caller-saved register holds
++  // nothing this region needs (its mapping would reload lazily after the
++  // call, exactly as a mapping dropped by pressure does), and temps are
++  // recycled after every instruction, so none is live here. The mapped set
++  // cannot change between the pushes and the pops (it is translator state,
++  // not machine state), so the pops re-derive it in reverse instead of
++  // recording it. The push count is kept even — an odd set pushes the first
++  // saved register once more — so the stack alignment at the call is exactly
++  // what the unconditional trampoline produced.
++  size_t pushed = 0;
++  Register first_pushed = Assembler::rdx;
++  const bool mapped_only = IsConfigFlagSet(kLiteMappedTrampoline);
++  if (mapped_only) {
++    for (unsigned i = 0; i < kNumGuestRegs; ++i) {
++      if (!gp_maintainer_.IsMapped(i)) {
++        continue;
++      }
++      Register mapped = gp_maintainer_.GetMapped(i);
++      if (mapped == Assembler::rcx || mapped == Assembler::rsi ||
++          mapped == Assembler::rdi || mapped == Assembler::r8 ||
++          mapped == Assembler::r9 || mapped == Assembler::r10 ||
++          mapped == Assembler::r11 || mapped == Assembler::rdx) {
++        if (pushed == 0) {
++          first_pushed = mapped;
++        }
++        as_.Push(mapped);
++        ++pushed;
++      }
++    }
++    if ((pushed & 1) != 0) {
++      as_.Push(first_pushed);
++      ++pushed;
++    }
++  } else {
++    as_.Push(Assembler::rdx);
++    as_.Push(Assembler::rcx);
++    as_.Push(Assembler::rsi);
++    as_.Push(Assembler::rdi);
++    as_.Push(Assembler::r8);
++    as_.Push(Assembler::r9);
++    as_.Push(Assembler::r10);
++    as_.Push(Assembler::r11);
++  }
++  // endregion
+   const uint32_t request = static_cast<uint32_t>(vd) | (static_cast<uint32_t>(vn) << 8) |
+                            (static_cast<uint32_t>(is_double) << 16) |
+                            (static_cast<uint32_t>(is_rsqrt) << 17) | (static_cast<uint32_t>(q) << 18);
+   as_.Movq(Assembler::rdi, Assembler::rbp);
+   as_.Movl(Assembler::rsi, static_cast<int32_t>(request));
+   as_.Call(reinterpret_cast<const void*>(&LiteTranslatorEstimateVector));
+-  as_.Pop(Assembler::r11);
+-  as_.Pop(Assembler::r10);
+-  as_.Pop(Assembler::r9);
+-  as_.Pop(Assembler::r8);
+-  as_.Pop(Assembler::rdi);
+-  as_.Pop(Assembler::rsi);
+-  as_.Pop(Assembler::rcx);
+-  as_.Pop(Assembler::rdx);
++  // region digitalis
++  if (mapped_only) {
++    // The pad register went on last, so it comes off first; the rest pops in
++    // the exact reverse of the push order.
++    if ((pushed & 1) != 0) {
++      as_.Pop(first_pushed);
++    }
++    for (unsigned i = kNumGuestRegs; i-- > 0;) {
++      if (!gp_maintainer_.IsMapped(i)) {
++        continue;
++      }
++      Register mapped = gp_maintainer_.GetMapped(i);
++      if (mapped == Assembler::rcx || mapped == Assembler::rsi ||
++          mapped == Assembler::rdi || mapped == Assembler::r8 ||
++          mapped == Assembler::r9 || mapped == Assembler::r10 ||
++          mapped == Assembler::r11 || mapped == Assembler::rdx) {
++        as_.Pop(mapped);
++      }
++    }
++  } else {
++    as_.Pop(Assembler::r11);
++    as_.Pop(Assembler::r10);
++    as_.Pop(Assembler::r9);
++    as_.Pop(Assembler::r8);
++    as_.Pop(Assembler::rdi);
++    as_.Pop(Assembler::rsi);
++    as_.Pop(Assembler::rcx);
++    as_.Pop(Assembler::rdx);
++  }
++  // endregion
+ }
+ // endregion
+ 
