@@ -119,6 +119,7 @@ pub(crate) const LOCALE: (Namespace, &str) = (Namespace::Droiduin, "locale");
 pub(crate) const RENDERER: (Namespace, &str) = (Namespace::Droiduin, "renderer");
 pub(crate) const DENSITY_FACTOR: (Namespace, &str) = (Namespace::Droiduin, "density_factor");
 pub(crate) const RENDER_SCALE: (Namespace, &str) = (Namespace::Droiduin, "render_scale");
+pub(crate) const SHOW_FPS: (Namespace, &str) = (Namespace::Droiduin, "show_fps");
 /// Replaced by [`FULL_LOGS_UNTIL`] ([`Store::migrate_detailed_logs`]).
 const DETAILED_LOGS: (Namespace, &str) = (Namespace::Droiduin, "detailed_logs");
 const FULL_LOGS_UNTIL: (Namespace, &str) = (Namespace::Droiduin, "full_logs_until");
@@ -299,6 +300,22 @@ impl Store {
             Renderer::Raster => "raster",
         };
         self.set(RENDERER.0, RENDERER.1, value);
+    }
+
+    /// `droiduin.show_fps`: whether the hub shows the running game's presented
+    /// frame rate, from the swap counter the runtime writes for measurement
+    /// tooling. Off when missing (the default) or not `"1"`; apps never read it.
+    pub fn show_fps(&self) -> bool {
+        self.get(SHOW_FPS.0, SHOW_FPS.1) == Some("1")
+    }
+
+    pub fn set_show_fps(&mut self, on: bool) {
+        match on {
+            true => self.set(SHOW_FPS.0, SHOW_FPS.1, "1"),
+            false => {
+                self.remove(SHOW_FPS.0, SHOW_FPS.1);
+            }
+        }
     }
 
     /// `droiduin.density_factor`: the user's multiplier on the output's density, `None` for
