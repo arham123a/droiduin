@@ -67,6 +67,8 @@ const DOUBLE_CLICK_SLOP: f64 = 6.0;
 /// A title press moves the window once dragged this far.
 const DRAG_SLOP: f64 = 4.0;
 const BTN_LEFT: u32 = 0x110;
+/// Room for the frame rate, left of the size menu (px).
+const BADGE_W: f32 = 66.0;
 const BTN_RIGHT: u32 = 0x111;
 
 /// A part of the bar.
@@ -87,6 +89,8 @@ pub(in crate::display) struct BarLayout {
     pub back: (f32, f32),
     pub title: (f32, f32),
     pub size: (f32, f32),
+    /// The frame rate's text, right of the title and left of the size menu.
+    pub badge: (f32, f32),
     /// The size menu's label width, its icon included (`paint::SIZE_ICON`); 0: only its icon
     /// fits.
     pub label_w: f32,
@@ -113,10 +117,12 @@ impl BarLayout {
         let min = slot(min);
         let title_x = back.1 + 8.0;
         if !size {
+            let badge = ((right - 8.0 - BADGE_W).max(title_x), right - 8.0);
             return BarLayout {
                 back,
-                title: (title_x, (right - 8.0).max(title_x)),
+                title: (title_x, (badge.0 - 12.0).max(title_x)),
                 size: (right, right),
+                badge,
                 label_w: 0.0,
                 min,
                 max,
@@ -133,10 +139,12 @@ impl BarLayout {
             label_w = 0.0;
             size = with_label(0.0);
         }
+        let badge = ((size.0 - 12.0 - BADGE_W).max(title_x), size.0 - 12.0);
         BarLayout {
             back,
-            title: (title_x, (size.0 - 12.0).max(title_x)),
+            title: (title_x, (badge.0 - 12.0).max(title_x)),
             size,
+            badge,
             label_w,
             min,
             max,
@@ -510,6 +518,7 @@ impl State {
             active: d.activated,
             title: d.title.clone(),
             layout: d.layout(gw),
+            stats: super::fps::badge(),
             size_label: d.label.clone(),
             hover: d.hover,
             pressed: d.pressed,
@@ -776,6 +785,19 @@ impl Display {
                 && let Some((size, layout)) = self.state.frame_target(id)
             {
                 self.renderer.redraw(id, size, layout);
+            }
+        }
+    }
+
+    /// Measures the frame rate the bars draw, redecorating the windows whose text changed.
+    /// Called from the event loop: the rate is the app's, one for every window of it.
+    pub fn tick_fps(&mut self) {
+        if !super::fps::tick(std::time::Instant::now()) {
+            return;
+        }
+        for id in 0..self.state.windows.len() as WindowId {
+            if self.state.decor(id).is_some() {
+                self.state.redecorate(id);
             }
         }
     }
