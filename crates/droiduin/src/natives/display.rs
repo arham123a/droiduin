@@ -471,6 +471,7 @@ fn android_keycode(evdev: u32) -> i32 {
 fn pump(env: &mut JNIEnv) {
     let Some((up, result)) = CONN.with_borrow_mut(|c| {
         let c = c.as_mut()?;
+        c.display.tick_fps();
         let result = c.display.dispatch_pending();
         Some((c.up.clone(), result))
     }) else {

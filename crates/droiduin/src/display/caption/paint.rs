@@ -141,6 +141,8 @@ pub(in crate::display) struct CaptionLook {
     pub active: bool,
     pub title: String,
     pub layout: BarLayout,
+    /// The app's presented-frame rate (`"58 fps"`), once measured.
+    pub stats: Option<String>,
     pub size_label: String,
     pub hover: Option<Part>,
     pub pressed: Option<Part>,
@@ -401,6 +403,22 @@ fn caption(canvas: &Canvas, c: &CaptionLook, pen: &Pen) {
     if title_w > 8.0 {
         let p = paragraph(&c.title, TITLE_SIZE, Weight::SEMI_BOLD, fg, title_w);
         p.paint(canvas, (l.title.0, ((c.bar - p.height()) / 2.0).round()));
+    }
+    // The frame rate, right of the title (left of the size menu).
+    if let Some(stats) = c.stats.as_deref() {
+        let (bx0, bx1) = l.badge;
+        if bx1 - bx0 > 8.0 {
+            let color = if c.active { t.fg } else { t.muted };
+            let p = styled(
+                &[(stats, Weight::MEDIUM)],
+                LABEL_SIZE,
+                color,
+                bx1 - bx0,
+                1,
+                TextAlign::Right,
+            );
+            p.paint(canvas, (bx0, ((c.bar - p.height()) / 2.0).round()));
+        }
     }
     // Size menu: a pill with a resize icon, the current mode and a chevron; only the icon
     // when the label doesn't fit (no pill on a fixed-size window).
