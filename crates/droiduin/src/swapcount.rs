@@ -22,6 +22,11 @@ static LAST_WRITE_NS: AtomicU64 = AtomicU64::new(0);
 /// Path of the counter. Fixed so tooling can read it without configuration.
 pub const PATH: &str = "/tmp/droiduin-swaps.txt";
 
+/// Swaps completed since the process started.
+pub fn total() -> u64 {
+    SWAPS.load(Ordering::Relaxed)
+}
+
 /// Records one completed swap. Cheap enough for the frame path: one atomic add, and a stat every
 /// 60 calls or so.
 pub fn tick() {

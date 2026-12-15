@@ -1008,6 +1008,9 @@ impl Ctx {
             self.apply(win, size);
             let t = Instant::now();
             let presented = backend.present(id, &win.target.surface, damage)?;
+            if presented {
+                crate::swapcount::tick();
+            }
             phases.present += t.elapsed();
             if presented {
                 return Ok(true);
