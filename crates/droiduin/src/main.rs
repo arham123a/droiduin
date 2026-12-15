@@ -73,6 +73,7 @@ mod shortcuts;
 mod signers;
 mod stop;
 mod supervisor;
+mod swapcount;
 mod translate;
 mod visibility;
 mod webview;
